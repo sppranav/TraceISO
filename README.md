@@ -229,9 +229,7 @@ python -m pip install -e ".[tools]"
 
 ## Citation
 
-If you use TraceISO in published work, please cite the associated TraceISO
-publication and the software release used in your analysis. Citation details
-for the publication will be added after publication.
+If you use TraceISO in published work, please cite "Pranav Seena Prem, Marcus Oelze, Martin Rosner, Björn Meermann; TraceISO: an open-source Python tool for MC-ICP-MS isotope ratio data processing. *J. Anal. At. Spectrom.* 2026; [https://doi.org/10.1039/d6ja00411c](https://doi.org/10.1039/d6ja00411c)"
 
 ---
 
