@@ -13,9 +13,9 @@ TraceISO is an open-source application for processing solution-mode MC-ICP-MS is
 ## Key features
 
 - Six isotope systems: Li, B, Mg, Sr, Cd and Pb
-- SSB, Sr internal normalisation and Pb–Tl external normalisation
+- Standard-sample bracketing (SSB), Sr internal normalisation and Pb–Tl external normalisation
 - Cycle-level inspection and filtering
-- Configurable GUM-based uncertainty budgets
+- Configurable uncertainty budgets based on the Guide to the Expression of Uncertainty in Measurement (GUM)
 - Optional Monte Carlo uncertainty cross-check
 - Excel, CSV and JSON export with processing records
 
@@ -117,6 +117,7 @@ TraceISO runs locally on your computer. The main application opens in your brows
 **Current release: TraceISO v1.0.0**
 
 TraceISO v1.0.0 supports solution-mode MC-ICP-MS measurements for Li, B, Mg, Sr, Cd and Pb.
+
 ---
 
 ## Workflow
@@ -229,7 +230,9 @@ python -m pip install -e ".[tools]"
 
 ## Citation
 
-If you use TraceISO in published work, please cite "Pranav Seena Prem, Marcus Oelze, Martin Rosner, Björn Meermann; TraceISO: an open-source Python tool for MC-ICP-MS isotope ratio data processing. *J. Anal. At. Spectrom.* 2026; [https://doi.org/10.1039/d6ja00411c](https://doi.org/10.1039/d6ja00411c)"
+If you use TraceISO in published work, please cite:
+
+Pranav Seena Prem, Marcus Oelze, Martin Rosner, Björn Meermann; TraceISO: an open-source Python tool for MC-ICP-MS isotope ratio data processing. *J. Anal. At. Spectrom.* 2026; [https://doi.org/10.1039/d6ja00411c](https://doi.org/10.1039/d6ja00411c)
 
 ---
 
