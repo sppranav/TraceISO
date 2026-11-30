@@ -4,6 +4,10 @@ TraceISO is an open-source application for processing solution-mode MC-ICP-MS is
 
 **Supported isotope systems:** Li, B, Mg, Sr, Cd and Pb.
 
+![TraceISO workflow from MC-ICP-MS ion signals through data processing and corrections to isotope ratios, δ values and uncertainty](assets/d6ja00411c-ga.png)
+
+*TraceISO workflow: from MC-ICP-MS ion signals to corrected isotope ratios, δ values and associated measurement uncertainties.*
+
 ---
 
 ## Key features
