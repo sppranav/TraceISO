@@ -84,13 +84,17 @@ Inspector, Instrumental Drift, Results & Statistics, Uncertainty Budgets, and
 Export. In Uncertainty Budgets, the **Budget review** subview shows the current
 budgets; budget settings take effect immediately, while profile and per-sample
 applicability edits require their Apply controls. Review Results & Statistics
-again after changing uncertainty settings, then export.
+again after changing uncertainty settings, then export. Opening a tab never
+changes a setting: a contributor you have not changed follows the default for
+the current correction mode, a contributor you changed keeps your choice when SSB
+or delta is switched, and **Restore default contributors** removes your choices.
+Switching on **Report delta values** starts with delta output.
 
 Use the upload box’s **×** to remove the loaded file and clear its session data.
-Your original file on disk is retained. **Reset to Original** keeps the dataset,
+Your original file on disk is retained. **Reset analysis to loaded data** keeps the dataset,
 restores its initial sample edits, and discards processed results.
 
-Sidebar search and type filters affect only the **Inspect samples** selector.
+Sidebar search and type filters affect only the **Sample navigation** selector.
 Its run/index labels distinguish duplicate names; selecting a sample there always
 opens Sample Inspector. Loaded-file details start collapsed. Plot-layer,
 threshold, outlier and statistics controls are in Sample Inspector beside their plots.
@@ -117,6 +121,23 @@ staged list to the applied exclusions without changing masks; **Clear applied
 exclusions** is a separate action. Export's advanced sheet options list each
 worksheet name in parentheses. Panels stack on narrower windows.
 
+**All STD/SMP/BLK**, **Search & assign** and **Restore classifications and
+inclusion** do not change anything at once: they show what would change (for
+example "41 SMP → STD · 85 BLK → STD (126 runs)") and wait for **Apply
+changes**; **Cancel** keeps every type, Include setting and result. A click that
+would change nothing says so and keeps the processed result. The ratio you
+choose in Results & Statistics, Sample Inspector or Uncertainty Budgets is kept
+across those tabs; Instrumental Drift keeps its own fit ratio and names both when
+they differ. In Sample Inspector, **Arrows move through** sets whether ◀ and ▶
+step through all runs, the sidebar's filtered runs or runs of the same type, and
+the line beside it names the position and both destinations. Hovering over a
+cycle shows that cycle's values only, with the source of any exclusion, and the
+summary counts cycles rejected by the filter at Execute next to manual
+exclusions. In Instrumental Drift, a commit is refused while the fit settings
+differ from the previewed fit; a table under the plot lists the standards behind
+the fit. Export warns above **Prepare report** when QC checks failed for a
+selected ratio; the export stays available.
+
 For Sr data, **Calibrate against Sr standard** is off by default. Enable it and
 select the calibration standard runs explicitly to calibrate 87Sr/86Sr against
 the selected reference material. Sample Inspector keeps separate internally
@@ -127,6 +148,10 @@ execute data reduction. If a selected standard is unusable, normalized results
 remain available for inspection and the app explains why calibrated final
 results are unavailable. Changing calibration settings or standard-cycle
 selections requires executing data reduction again.
+
+By default only 87Sr/86Sr has an Sr uncertainty budget. Blank uncertainty is
+propagated through the Sr correction chain for that ratio only, so the
+84Sr/86Sr and 88Sr/86Sr budgets are shown as unavailable, with the reason.
 
 For Pb data, the Hg correction control is available for both ordinary SSB and
 Pb–Tl external normalization when a 202Hg monitor is present. On SSB, TraceISO
@@ -144,6 +169,14 @@ normalization and optional calibration path. If its calibration reference cannot
 be resolved, the Tl-normalized trace remains available and the calibration reason
 is stated explicitly.
 
+For Pb–Tl, the accepted Tl value belongs to the Tl normalization ratio selected
+under **Configure processing**, in that orientation. A value recorded for another
+ratio, or for the reverse orientation, is never used: if the selected ratio has no
+value, enter it there; **Execute Data Reduction** is unavailable until you do.
+The Tl standard uncertainty on the Uncertainty tab applies only to the ratio it was
+entered for; after changing the ratio, re-enter it or select **Use this value for**
+the new ratio.
+
 Excel result and cycle series follow the ratio selection in Session Configuration.
 Clearing that selection removes ratio series; requested intensity data remain.
 Available custom ratios are included, and changing the selection requires preparing
@@ -155,7 +188,13 @@ detail** adds Budget_Detail (on by default); turning it off keeps uncertainty
 in Results. **Cycle_Data workbook view** adds one combined cycle table (off by
 default) containing every recorded observation, all intensity channels, and
 per-cycle series for selected ratios, including blanks and excluded values. Calibration and drift stages remain
-distinct. Reprocess after changing a calibration standard's accepted cycles.
+distinct. The Summary counts the observations with Sr-standard calibration applied
+and those where it was unavailable, and names each unavailable run with its
+recorded reason. If any run has a refinement-stability warning, the Summary explains
+the two-refinement method once and lists each warning as recorded. If a calibration
+standard's accepted cycles change after processing, for example because its cycle
+window was narrowed, no format can be exported until you execute data reduction
+again.
 
 For Pb with external Tl normalization, Excel offers **Include uncertainty detail**
 (on by default) and **Include cycle data** (off by default). Summary and Results
@@ -170,27 +209,70 @@ In an Engine-B session with SSB enabled, Excel automatically uses the compact
 SSB scientific report. **Summary** and **Results** are always included;
 **Budget_Detail** is selected by default, and the optional **Cycle_Data** view is
 one combined sheet containing every observation and intensity channel, including blanks,
-with each selected ratio's accepted/excluded status. In other workflows, choose the Excel
-**Workbook layout**: *Diagnostic* keeps the familiar
-workbook led by the Results sheet; *Analyst report* adds **Reported Results**, one
-row per sample, ratio and output mode with its U and Coverage k, and keeps Results
-as an optional diagnostic. Contributor-level budgets (Uncertainty_Budgets) and the
-optional wide view (Budget_Detail) describe the same budgets. Contributor Profiles
+with each selected ratio's accepted/excluded status. Its Summary lists the recorded
+warnings, each with the observation it belongs to.
+
+In other workflows, choose the Excel **Workbook layout**: *Diagnostic* keeps the
+familiar workbook led by the Results sheet; *Analyst report* adds **Reported
+Results**, one row per sample, ratio and output mode with its U and Coverage k, and
+keeps Results as an optional diagnostic. In Reported Results, **Unit (value, U,
+u_c)** is the unit of those three values, and **Reference ratio** is a ratio on
+every row, delta rows included. In Results, **Total cycles** counts the cycles of
+the exported ratio series, and is empty when a row has no ratio series or its
+series differ in length. Contributor-level budgets (Uncertainty_Budgets) and the
+optional wide view (Budget_Detail) describe the same budgets; Budget_Detail's
+contributor columns are relative standard uncertainties in ‰. Contributor Profiles
 lists the profiles your samples use unless you tick the complete library for audit.
-Per-sample audit cycle sheets are not written for blanks. For every format, choose
-the options and select **Prepare report**; the download appears only while that
-prepared file still matches the current session. For CSV, choose
-**Complete audit CSV** or **Compact CSV** independently of **All selected ratios**
-or **One ratio**, then use the single download action. Complete audit carries the
-full provenance on every row; Compact keeps the same results without those repeated
-records. In the Results summary table, U is shown
-beside its Coverage k and u_c is the combined standard uncertainty.
+In Sample Applicability, Source is "default" when no profile was assigned, even if
+the row has a note. Per-sample audit cycle sheets are not written for blanks.
+
+Every Excel Summary names the source file, the reference material with the
+certified value and standard uncertainty (k = 1) of each reported ratio, and the
+uncertainty contributors that were included or switched off.
+
+For every format, choose the options and select **Prepare report**; the download
+appears only while that prepared file still matches the current session. For CSV,
+choose **All selected ratios** or **One ratio**, then use the single download
+action. The CSV has one row for every observation, blanks included, and ratio in
+scope; each row also names the source file, the software version and the export
+time. **One ratio** offers only the ratios selected for export, and with no ratio
+selected no CSV is prepared. The JSON file holds one block of run information:
+source file, software, reference material and certified values, uncertainty
+contributors, coverage and processing choices. In JSON, **Include per-cycle
+measurements** writes each observation's recorded cycle values into its sample
+record, blanks included; SSB and delta cycle arrays are written only with this
+option. With budgets, each standard-repeatability record appears once under
+`reprod_results`, and a budget names its record by `reprod_result_id`. In the CSV,
+u_c, U and the ‰ values are written at full precision, and **Budget state** gives
+each budget's state in words. In the SSB report, a mean is displayed to the last
+digit of the 2SE or U beside it (the cell keeps the full value), the headings read
+**Correction factor, K** and **Coverage factor, k**, the cycle statistics name
+their layer, and Results and Budget_Detail end with the **Observation ID** that
+the CSV and JSON use.
+
+In the Results summary table, U is shown
+beside its **Coverage factor, k** and u_c is the combined standard uncertainty. Each
+reported result appears once, as **δ (‰)** in delta output or as **Reported absolute
+ratio** otherwise, followed by **U of δ (‰)** or **U of absolute ratio**. Each
+ratio's columns sit under its isotope pair: first the **Reported result**, then
+the **Measured-cycle statistics**, whose **Mean** is the mean of the accepted
+cycles before SSB normalization (**Mean measured ratio** in the table downloads).
+An absolute ratio names the correction layer it was computed on (for example
+SSB-corrected or IIF-corrected), in the group heading when all rows share it and
+beside each value otherwise; **Basis unavailable** means it could not be
+confirmed. Hover over a heading for its definition; under the table, the δ
+reference names the certified material or the bracketing standards.
 Results leads with delta when delta reporting is active and otherwise with the
-ratio; the aligned ratio comparison and intensity diagnostics are optional.
-Results plots start compact; use **Enlarged export view** to inspect and download
-the publication-styled PNG or SVG. Long sessions initially plot by run order and
-show sample names on hover. In Sample Inspector, **Reset ratio view** restores
-the full plot range without altering the cycle window or exclusions.
+ratio. With delta, the absolute ratio follows automatically when it is
+SSB-corrected or Pb-calibrated; for delta-only bracketing, where it stays on the
+measured scale, **Show aligned absolute-ratio comparison** adds it on request.
+The intensity diagnostics always follow. Results plots are shown in their
+publication-styled view. Use **Download full plot (PNG)** or
+**Download full plot (SVG)** below a plot to save it with the current plot
+settings. The plot toolbar's camera captures the current browser view.
+Long sessions initially plot by run order and show sample names on hover.
+In Sample Inspector, **Reset ratio view** restores the full plot range without
+altering the cycle window or exclusions.
 
 ---
 
@@ -200,9 +282,11 @@ Use the `.bat` files. The `.command` files are for macOS and can be ignored.
 
 ## A1. First Launch
 
-1. Double-click `00_Setup_Update_Dependencies.bat` and wait for
-   `Setup completed successfully.` This step is required once — the launcher
-   does **not** install anything by itself.
+1. Double-click `00_Setup_Update_Dependencies.bat`. It shows the folder, the
+   Python it found and whether it will create or update `venv`, then asks
+   **Continue with setup?** Press **Y** to continue; **N** cancels and nothing
+   is changed. Wait for `Setup completed successfully.` This step is required
+   once — the launcher does **not** install anything by itself.
 2. Double-click `01_TraceISO_Launcher.bat`.
 3. A window named **TraceISO Setup + Launcher** should open.
 4. Click **Launch TraceISO** if it does not start automatically.
@@ -221,8 +305,9 @@ If the browser does not open:
 `00_Setup_Update_Dependencies.bat`:
 
 1. finds Python
-2. creates the `venv` folder
-3. installs the application and GUI dependencies
+2. shows what it will do and asks you to continue
+3. creates the `venv` folder
+4. installs the application and GUI dependencies
 
 `01_TraceISO_Launcher.bat`:
 
@@ -270,6 +355,10 @@ Run `00_Setup_Update_Dependencies.bat`, wait for it to finish, then launch again
 
 ### D. Setup or dependency repair keeps failing
 
+When setup stops, its last lines name the stage that failed and the exit code,
+for example `Setup failed at: Updating pip (exit code 1).`, followed by a
+`Next step:` line for that stage. Try that step first. If setup still fails:
+
 1. Close all TraceISO windows.
 2. Delete the local `venv` folder in the TraceISO project directory.
 3. Run `00_Setup_Update_Dependencies.bat` again.
@@ -277,7 +366,8 @@ Run `00_Setup_Update_Dependencies.bat`, wait for it to finish, then launch again
 ### E. A local port is already in use
 
 Close old TraceISO windows and try again.
-The launcher can use another local port if needed.
+The launcher looks for a free local port (8501–8510 first) and never starts
+TraceISO on a port that is already in use; if none is free, it says so.
 
 ---
 
@@ -289,8 +379,10 @@ No coding is required: these are double-clickable files, the same as on Windows.
 ## B1. First Launch
 
 1. Double-click `00_Setup_Update_Dependencies.command`.
-   A Terminal window opens and installs everything. Wait for
-   `Setup completed successfully.`
+   A Terminal window opens and shows the folder, the Python it found and
+   whether it will create or update `venv`, then asks **Continue with setup?**
+   Type **Y** and press Return to continue; anything else cancels and nothing
+   is changed. Wait for `Setup completed successfully.`
 2. Double-click `01_TraceISO_Launcher.command`.
 3. Your browser opens to the local TraceISO page.
 4. Leave the Terminal window open while you work.
@@ -315,9 +407,10 @@ chmod +x 00_Setup_Update_Dependencies.command 01_TraceISO_Launcher.command
 `00_Setup_Update_Dependencies.command`:
 
 1. finds Python 3.10 or newer
-2. creates the `venv` folder
-3. installs the application dependencies
-4. installs the optional PyQt5 desktop tools if a wheel is available
+2. shows what it will do and asks you to continue
+3. creates the `venv` folder
+4. installs the application dependencies
+5. installs the optional PyQt5 desktop tools if a wheel is available
 
 `01_TraceISO_Launcher.command`:
 
@@ -416,6 +509,10 @@ again.
 
 ### D. Setup keeps failing
 
+When setup stops, its last lines name the stage that failed and the exit code,
+for example `Setup failed at: Updating pip (exit code 1).`, followed by a
+`Next step:` line for that stage. Try that step first. If setup still fails:
+
 1. Close all TraceISO windows.
 2. Delete the `venv` folder in the TraceISO project directory.
 3. Run `00_Setup_Update_Dependencies.command` again.
@@ -459,8 +556,13 @@ In CRM Manager, **Apply to Library** validates the current form in memory;
 Pending edits are protected when navigating or closing. **Replace Library from JSON**
 previews record and element-setting differences and shows the destination before
 replacing the in-memory library. Search filters names/elements; validation issues
-open the affected record. Derived Ratios includes a read-only standard uncertainty
-where its semantics permit conversion. Blank uncertainty remains different from zero.
+open the affected record. **Stored and derived ratios · Read-only** lists the stored
+ratios and the ones calculated from them for the preview, with the standard
+uncertainty u where its semantics permit conversion; only stored rows belong to the
+record. **Derive Ratio** names the stored ratios it calculates from before it adds
+the new ratio. The **▸ Show** / **▾ Hide** buttons on that panel and on **Atomic
+Masses** only open or close the section; they do not include or exclude anything.
+Blank uncertainty remains different from zero.
 
 In Data Extractor, choose a built-in template or Custom Mapping, use the
 visible mapping controls, and undo/redo mapping changes with Ctrl+Z/Ctrl+Shift+Z.

@@ -84,6 +84,22 @@ def blank_correction_active(sample: Sample, state: Optional[AppState] = None) ->
     return bool(sample.used_blanks)
 
 
+def blank_subtracted_from_channel(sample: Sample, isotope: str) -> bool:
+    """Return whether a blank mean was actually subtracted from one intensity channel.
+
+    A run can have an assigned blank (:func:`blank_correction_active`) that has
+    no usable mean for some isotopes. The blank step copies those channels
+    unchanged and lists them in ``metadata["blank_uncorrected_channels"]``, so
+    their "blank-corrected" intensity is the raw one and must not be labelled
+    blank-corrected. A result without that record keeps the run-level answer.
+    """
+    if not blank_correction_active(sample):
+        return False
+    metadata = getattr(sample, "metadata", None)
+    uncorrected = metadata.get("blank_uncorrected_channels") if isinstance(metadata, dict) else None
+    return str(isotope) not in {str(iso) for iso in (uncorrected or ())}
+
+
 def format_name(name: str) -> str:
     """Format isotope/ratio names with HTML superscripts for Plotly.
 
@@ -97,6 +113,18 @@ def format_name(name: str) -> str:
 def get_sample_state_key(sample: Sample) -> str:
     """Return the canonical collision-safe state key for a sample."""
     return sample_cycle_key(sample)
+
+
+def sample_cycle_count(sample: Sample) -> int:
+    """Number of acquisition cycles for cycle windows and manual exclusions.
+
+    Delegates to ``domain.models.exclusion_cycle_count`` so the UI and the
+    pipeline's mask snapshot use one definition (it falls back to the longest
+    ratio series for a run recorded with ratios only).
+    """
+    from domain.models import exclusion_cycle_count
+
+    return exclusion_cycle_count(sample)
 
 
 def format_sample_display_label(sample: Sample) -> str:
@@ -386,6 +414,7 @@ def finalize_processing_run(state: AppState, result: Any) -> None:
 
     state.result = result
     state.warnings = list(getattr(result, "warnings", []) or [])
+    clear_run_failure()
     # A031: the named event clears every derived cache, not just the analytical
     # one. Clearing the runtime budget cache alone left the Monte Carlo display
     # cache holding the previous reduction's numbers.
@@ -559,6 +588,31 @@ def _count_processed_sample_types() -> Tuple[Dict[str, int], int]:
     return counts, len(processed_exclusions)
 
 
+#: The latest Execute Data Reduction attempt, when it failed. Kept until the
+#: next successful run or a new file, so the failure stays visible after the
+#: render that raised it, and the header never reports an older success alone.
+SESSION_KEY_LAST_RUN_FAILURE = "_last_run_failure"
+
+
+def record_run_failure(error: BaseException) -> None:
+    """Keep the failed attempt's message and time (HH:MM)."""
+    from datetime import datetime
+
+    st.session_state[SESSION_KEY_LAST_RUN_FAILURE] = {
+        "error": str(error) or type(error).__name__,
+        "at": datetime.now().strftime("%H:%M"),
+    }
+
+
+def last_run_failure() -> Optional[Dict[str, Any]]:
+    failure = st.session_state.get(SESSION_KEY_LAST_RUN_FAILURE)
+    return failure if isinstance(failure, dict) else None
+
+
+def clear_run_failure() -> None:
+    st.session_state.pop(SESSION_KEY_LAST_RUN_FAILURE, None)
+
+
 def get_processing_status_message(
     state: Optional[AppState] = None,
 ) -> Optional[Tuple[str, str]]:
@@ -573,11 +627,30 @@ def get_processing_status_message(
         empty_label="0 active measurements",
     )
 
+    failure = last_run_failure()
     if not state.has_result:
+        if state.has_data and not any(current_counts.values()):
+            return "warning", (
+                "No measurements are included. Include at least one in the Include "
+                "column of Classify samples (Session Configuration)."
+            )
+        if failure:
+            return "error", f"Last attempt failed at {failure['at']}: {failure['error']}"
         msg = f"Ready to execute data reduction: {current_summary} loaded."
         if current_excluded:
             msg += f" {_pluralize(current_excluded, 'sample')} currently excluded."
         return "info", msg
+
+    if failure:
+        # The previous result is still committed; say which run it came from,
+        # and that it is also out of date when the settings changed since.
+        msg = (
+            f"Last attempt failed at {failure['at']}: {failure['error']}. "
+            "Results shown are from the previous successful run."
+        )
+        if settings_changed_since_processing(state):
+            msg += " Current settings also differ from those results."
+        return "warning", msg
 
     if settings_changed_since_processing(state):
         processed_counts, processed_excluded = _count_processed_sample_types()

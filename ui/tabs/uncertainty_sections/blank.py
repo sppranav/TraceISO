@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from html import escape
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -13,12 +12,16 @@ from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
 from config.settings import UncertaintyConfig, is_russell_law_normalization_engine
 from domain.filters.outlier import get_filtered_values, get_runtime_mask
 from domain.models import Sample
+from ui.components.data_table import DataColumn, table_html
 from ui.state import get_state
+from ui.tabs.uncertainty_sections import shared_ui
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
     _render_equation_note_block,
 )
 from ui.config_plotly import (
+    chart_export_name,
+    session_export_stem,
     get_plotly_config,
     PLOTLY_ANNOTATION_FONT_SIZE,
     PLOTLY_AXIS_TITLE_FONT_SIZE,
@@ -91,14 +94,12 @@ def _render_blank_correction_section(
         for sample in active_nonblank
     }
     sample_options = [get_sample_state_key(sample) for sample in active_nonblank]
-    widget_key = "uncertainty_blank_sample"
-    if st.session_state.get(widget_key) not in sample_options:
-        st.session_state[widget_key] = sample_options[0]
-    selected_sample_key = st.selectbox(
+    selected_sample_key = shared_ui.render_run_selector(
         "Sample for blank diagnostics",
-        options=sample_options,
-        format_func=lambda key: sample_labels.get(key, str(key)),
-        key=widget_key,
+        sample_options,
+        sample_labels,
+        key="uncertainty_blank_sample",
+        focus_label=shared_ui.focus_run_label(all_samples),
     )
     selected_sample = next(
         (sample for sample in active_nonblank if get_sample_state_key(sample) == selected_sample_key),
@@ -229,7 +230,19 @@ def _render_blank_correction_section(
                     blank_stats_rows,
                     selected_sample_name=selected_sample.name,
                 )
-                st.plotly_chart(blank_fig, width="stretch", config=get_plotly_config())
+                st.plotly_chart(
+                    blank_fig,
+                    width="stretch",
+                    config=get_plotly_config(
+                        chart_export_name(
+                            session_export_stem(),
+                            selected_sample.name,
+                            f"run{selected_sample.run_number}",
+                            ratio_name,
+                            "BlankCovariation",
+                        )
+                    ),
+                )
 
         if blank_stats_rows:
             stats_df = _format_blank_stats_dataframe(
@@ -701,8 +714,6 @@ def _format_blank_stats_dataframe(
                     }
                 )
         stats_df = pd.DataFrame(rows)
-        for column in ("u_x SD", "u_y SD", "u_x input", "u_y input", "Empirical r", "Applied r"):
-            stats_df[column] = stats_df[column].map(lambda value: f"{float(value):.6f}")
         return stats_df
 
     stats_df = pd.DataFrame(blank_stats_rows)
@@ -732,8 +743,6 @@ def _format_blank_stats_dataframe(
             "Applied r",
         ]
     ]
-    for column in ("u_num SD", "u_den SD", "u_num input", "u_den input", "Empirical r", "Applied r"):
-        stats_df[column] = stats_df[column].map(lambda value: f"{float(value):.6f}")
     return stats_df
 
 
@@ -806,7 +815,7 @@ def _build_blank_covariation_figure(
         ),
         xaxis_title=f"{format_isotope_label(num_isotope)} blank intensity (V)",
         yaxis_title=f"{format_isotope_label(den_isotope)} blank intensity (V)",
-        height=320,
+        height=340,
         margin=dict(l=80, r=20, t=60, b=60),
         legend=dict(
             orientation="h",
@@ -977,7 +986,7 @@ def _build_blank_covariation_3var_figures(
             ),
             xaxis_title=f"{format_isotope_label(x_iso)} blank intensity (V)",
             yaxis_title=f"{format_isotope_label(y_iso)} blank intensity (V)",
-            height=420,
+            height=340,
             margin=dict(l=90, r=30, t=70, b=70),
             showlegend=False,
         )
@@ -1139,6 +1148,7 @@ def _build_blank_detail_dataframe(
         rows.append(
             {
                 "Sample": sample.name,
+                "Run": sample.run_number,
                 "Type": sample.sample_type.upper(),
                 "Blanks used": ", ".join(blank.name for blank in blank_samples),
                 "Blank source": "Fallback" if used_fallback else "Assigned",
@@ -1324,125 +1334,29 @@ def _format_blank_detail_dataframe(detail_df: pd.DataFrame) -> pd.DataFrame:
             columns=["I_aux", "u_aux SD", "u_aux input"],
             errors="ignore",
         )
-    if "Covariance term (u_blank^2)" in display_df.columns:
-        display_df["Covariance term (u_blank^2)"] = display_df[
-            "Covariance term (u_blank^2)"
-        ].map(_format_correlation_term_abs2)
-    if "u_blank reduction from r (%)" in display_df.columns:
-        display_df["u_blank reduction from r (%)"] = display_df[
-            "u_blank reduction from r (%)"
-        ].map(lambda value: _format_fixed_decimal(value, 2))
-    for column in ("I_num", "I_den", "I_aux"):
-        if column in display_df.columns:
-            display_df[column] = display_df[column].map(
-                lambda value: _format_fixed_decimal(value, 4)
-            )
-    for column in (
-        "u_num SD",
-        "u_den SD",
-        "u_aux SD",
-        "u_num input",
-        "u_den input",
-        "u_aux input",
-        "u_blank (r=0)",
-        "u_blank (with r)",
-        "Δ r",
-    ):
-        if column in display_df.columns:
-            display_df[column] = display_df[column].map(
-                lambda value: _format_fixed_decimal(value, 8)
-            )
-    if "Applied r" in display_df.columns:
-        display_df["Applied r"] = display_df["Applied r"].map(
-            lambda value: _format_fixed_decimal(value, 3)
-        )
-    if "u_blank (‰)" in display_df.columns:
-        display_df["u_blank (‰)"] = display_df["u_blank (‰)"].map(
-            lambda value: _format_fixed_decimal(value, 5)
-        )
-    display_df["ν_blank"] = display_df["ν_blank"].map(
-        lambda value: "∞" if value == float("inf") else str(int(value))
-    )
-    return display_df
+    return _blank_detail_in_run_order(display_df)
+
+
+def _blank_detail_in_run_order(detail_df: pd.DataFrame) -> pd.DataFrame:
+    """Rows in run order (D7), for the table and its CSV alike; runs without a number last."""
+    if "Run" not in detail_df.columns:
+        return detail_df
+    return detail_df.sort_values("Run", kind="stable", na_position="last").reset_index(drop=True)
 
 
 def _render_blank_html_table(display_df: pd.DataFrame) -> None:
-    """Render a blank diagnostic table with controllable header styling."""
-    header_style = (
-        "color:#000000 !important;"
-        "-webkit-text-fill-color:#000000 !important;"
-        "background:#F4F5F7;"
-        "font-weight:700;"
-        "text-align:left;"
-    )
-    header_cells = "".join(
-        f'<th style="{header_style}">{escape(str(column))}</th>'
-        for column in display_df.columns
-    )
-    body_rows = []
-    text_columns = {
-        "Sample",
-        "Type",
-        "Blanks used",
-        "Blank source",
-        "Model",
+    """Render raw blank diagnostics with their shared display kinds."""
+    kinds = {
+        "Sample": "sample", "Run": "run", "Type": "type", "Paired cycles": "count",
+        "Blanks used": "text", "Blank source": "text", "Blank file": "text",
+        "Pair": "text", "Input": "text", "Model": "text", "Blank input": "text",
+        "ν_blank": "dof", "Δ r": "difference",
     }
-    for _row_index, row in display_df.iterrows():
-        cells = []
-        for column in display_df.columns:
-            align = "left" if column in text_columns else "right"
-            cells.append(
-                f'<td style="text-align:{align};">'
-                f'{escape(str(row[column]))}</td>'
-            )
-        body_rows.append(f"<tr>{''.join(cells)}</tr>")
-    table_html = (
-        '<table class="blank-detail-table">'
-        f"<thead><tr>{header_cells}</tr></thead>"
-        f"<tbody>{''.join(body_rows)}</tbody>"
-        "</table>"
-    )
-    st.markdown(
-        f"""
-        <style>
-        .blank-detail-table-wrap {{
-            overflow-x: auto;
-            border: 1px solid var(--t-line, #DCDFE5);
-            border-radius: 6px;
-            background: var(--t-bg, #FFFFFF);
-        }}
-        .blank-detail-table {{
-            border-collapse: separate;
-            border-spacing: 0;
-            min-width: max-content;
-            width: 100%;
-            font-family: var(--t-mono, "Consolas", monospace);
-            font-size: 12px;
-            font-feature-settings: "tnum";
-        }}
-        .blank-detail-table th,
-        .blank-detail-table td {{
-            padding: 0.42rem 0.62rem;
-            white-space: nowrap;
-            border-bottom: 1px solid var(--t-line, #DCDFE5);
-            color: var(--t-ink, #0B0F17);
-            text-align: right;
-        }}
-        .blank-detail-table thead th {{
-            position: sticky;
-            top: 0;
-            z-index: 2;
-            color: #000000 !important;
-            -webkit-text-fill-color: #000000 !important;
-        }}
-        .blank-detail-table tbody tr:nth-child(even) td {{
-            background: var(--t-bg-2, #F4F5F7);
-        }}
-        </style>
-        <div class="blank-detail-table-wrap">{table_html}</div>
-        """,
-        unsafe_allow_html=True,
-    )
+    columns = [
+        DataColumn(str(column), str(column), kind=kinds.get(column, "working"))
+        for column in display_df.columns
+    ]
+    st.markdown(table_html(columns, display_df.to_dict("records")), unsafe_allow_html=True)
 
 
 def _render_blank_detail_download(detail_df: pd.DataFrame, ratio_name: str) -> None:
@@ -1453,7 +1367,9 @@ def _render_blank_detail_download(detail_df: pd.DataFrame, ratio_name: str) -> N
         .replace("\\", "_")
         .replace(" ", "_")
     )
-    csv_text = detail_df.to_csv(index=False, float_format="%.17g")
+    # Same row order as the table, with the Run column, so two runs that share
+    # a name stay two distinguishable rows.
+    csv_text = _blank_detail_in_run_order(detail_df).to_csv(index=False, float_format="%.17g")
     st.download_button(
         "Download blank detail CSV",
         csv_text,
@@ -1461,25 +1377,3 @@ def _render_blank_detail_download(detail_df: pd.DataFrame, ratio_name: str) -> N
         mime="text/csv",
         key=f"blank_detail_csv_{safe_ratio}",
     )
-
-
-def _format_fixed_decimal(value: object, decimals: int) -> str:
-    """Format a numeric value as fixed decimal text."""
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return ""
-    if not np.isfinite(numeric_value):
-        return ""
-    return f"{numeric_value:.{decimals}f}"
-
-
-def _format_correlation_term_abs2(value: object) -> str:
-    """Format a variance-space covariance term without scientific notation."""
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return ""
-    if not np.isfinite(numeric_value):
-        return ""
-    return f"{numeric_value:.8f}"

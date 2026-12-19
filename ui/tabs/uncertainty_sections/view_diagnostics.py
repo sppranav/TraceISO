@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
 from domain.uncertainty.scope import is_invalid_budget_scope, budget_scope_label, budget_scope_note
@@ -10,7 +9,7 @@ from domain.uncertainty.scope import is_invalid_budget_scope, budget_scope_label
 from config.contributor_names import canonical_contributor_display_label
 from config.settings import UncertaintyConfig
 from ui.formatting import format_uncertainty
-from ui.components.table_utils import style_status_column
+from ui.components.table_utils import contributor_row, render_status_table
 from ui.runtime_budget_cache import get_cached_runtime_budget
 from ui.tabs.uncertainty_sections import blank as blank_section
 from ui.tabs.uncertainty_sections import crm_certified_value as crm_section
@@ -35,6 +34,20 @@ def _format_dominant_contributor_label(name: str) -> str:
     return canonical_contributor_display_label(name) or name or "-"
 
 
+def diagnostic_contributor_rows(contributors: list) -> list[dict]:
+    """Rows of a diagnostic's contributor table (C2), values formatted.
+
+    An inactive contributor shows its recorded state (MISSING by default).
+    """
+    return [
+        contributor_row(
+            contributor,
+            status=getattr(contributor, "state", "MISSING"),
+        )
+        for contributor in contributors
+    ]
+
+
 def render_diagnostics_view(
     *,
     samples: list,
@@ -55,9 +68,28 @@ def render_diagnostics_view(
     # selectbox is instantiated, and drop any stale selection that no longer
     # maps to a section in the active engine context.
     shared_ui.consume_pending_diagnostic(context)
+    return_view = st.session_state.get(shared_ui.RETURN_VIEW_KEY)
+    if return_view:
+        # Back to the budget this jump came from, on the same run (UX-01/02).
+        focus_label = shared_ui.focus_run_label(samples)
+        back_label = f"\u2190 Back to {return_view}" + (f" \u00b7 {focus_label}" if focus_label else "")
+        if st.button(back_label, key="uncertainty_diagnostic_back"):
+            st.session_state.pop(shared_ui.RETURN_VIEW_KEY, None)
+            shared_ui.request_uncertainty_navigation(return_view)
     section_keys = [section.key for section in sections]
     if st.session_state.get("uncertainty_diagnostic_select") not in section_keys:
         st.session_state["uncertainty_diagnostic_select"] = section_keys[0]
+
+    if len(sections) == 1:
+        # One diagnostic: a one-item rail would only take a quarter of the
+        # width. Each panel has its own heading (tracker 6.5d).
+        return _render_selected_diagnostic(
+            section=sections[0],
+            samples=samples,
+            selected_ratio=selected_ratio,
+            u_config=u_config,
+            state=state,
+        )
 
     # Rail-only aggregate: cache-backed, used solely for section share %.
     try:
@@ -197,14 +229,12 @@ def _render_budget_contributor_snapshot(
         for sample in candidates
     }
     sample_options = [get_sample_state_key(sample) for sample in candidates]
-    widget_key = f"uncertainty_diag_sample_{section.key}"
-    if st.session_state.get(widget_key) not in sample_options:
-        st.session_state[widget_key] = sample_options[0]
-    selected_key = st.selectbox(
+    selected_key = shared_ui.render_run_selector(
         "Sample for contributor diagnostic",
-        options=sample_options,
-        format_func=lambda key: sample_labels.get(key, str(key)),
-        key=widget_key,
+        sample_options,
+        sample_labels,
+        key=f"uncertainty_diag_sample_{section.key}",
+        focus_label=shared_ui.focus_run_label(samples),
     )
     sample = next(
         (item for item in candidates if get_sample_state_key(item) == selected_key),
@@ -275,21 +305,4 @@ def _render_budget_contributor_snapshot(
         ]
     )
 
-    display_rows = []
-    for contributor in rows:
-        display_rows.append(
-            {
-                "Contributor": contributor.display_name,
-                "Status": "ACTIVE" if contributor.is_active else getattr(contributor, "state", "MISSING"),
-                "u abs": format_uncertainty(contributor.value_abs) if contributor.is_active else "0",
-                "u rel (‰)": format_uncertainty(contributor.value_rel_permil, unit="‰")
-                if contributor.is_active
-                else "0 ‰",
-                "Variance share (%)": round(contributor.percentage_contribution, 1),
-                "DoF": "∞"
-                if contributor.degrees_of_freedom == float("inf")
-                else f"{float(contributor.degrees_of_freedom):.1f}",
-            }
-        )
-
-    st.dataframe(style_status_column(pd.DataFrame(display_rows)), width="stretch", hide_index=True)
+    render_status_table(diagnostic_contributor_rows(rows), key="diagnostic_contributors")

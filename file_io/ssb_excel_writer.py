@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
@@ -27,6 +28,85 @@ from file_io.sanitize import format_contributor_name, format_isotope_label, safe
 
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_COLUMNS = 16_384
+# Cover wording for stored setting codes; the same words the Session
+# Configuration and Uncertainty tabs show for these choices.
+BLANK_METHOD_NAMES = {"none": "No blank correction", "before": "Preceding blank",
+                      "before_and_after": "Mean of adjacent blanks"}
+SSB_MODE_NAMES = {"alternating": "Nearest standard on each side", "block_average": "Adjacent standard blocks"}
+OUTPUT_MODE_NAMES = {"absolute_ratio": "Absolute ratio", "delta": "Delta (‰)"}
+_TYPE_NAMES = (("SMP", "sample", "samples"), ("STD", "standard", "standards"), ("BLK", "blank", "blanks"))
+OBSERVATION_ID_HEADING = "Observation ID"
+#: Display format of a coverage factor: 2 reads "2.0", 2.05 reads "2.05".
+COVERAGE_FACTOR_FORMAT = "0.0##"
+
+
+def observation_counts_text(result: ProcessingResult) -> str:
+    """"41 samples, 43 standards, 85 blanks": the observations by type."""
+    counts = Counter(str(s.sample_type).upper() for s in result.samples)
+    parts = []
+    for code, one, many in _TYPE_NAMES:
+        n = counts.pop(code, 0)
+        if n:
+            parts.append(f"{n} {one if n == 1 else many}")
+    parts += [f"{n} {code}" for code, n in sorted(counts.items())]
+    return ", ".join(parts)
+
+
+def decimals_for_precision(precision) -> Optional[int]:
+    """Decimal places that show ``precision`` to two significant figures.
+
+    A value is displayed to the same last digit as the uncertainty or spread
+    reported beside it, so a ratio of 14.797872 with 2SE 0.0011 reads 14.7979,
+    not 14.80. The stored number is unchanged; only its display format is set.
+    """
+    precision = _finite(precision)
+    if precision is None or precision <= 0:
+        return None
+    return min(12, max(0, 1 - math.floor(math.log10(precision))))
+
+
+def show_to_precision(cell, precision) -> None:
+    """Display a value cell to the decimal place of ``precision`` (two significant figures)."""
+    decimals = decimals_for_precision(precision)
+    if decimals is not None and isinstance(cell.value, (int, float)):
+        cell.number_format = "0." + "0" * decimals if decimals else "0"
+
+
+def observation_label(sample: Sample, duplicates: Optional[Counter] = None) -> str:
+    """Name and run of one observation, with its ID when another shares both."""
+    label = sample.name if sample.run_number is None else f"{sample.name} (run {sample.run_number})"
+    if duplicates is not None and duplicates[(sample.name, sample.run_number)] > 1:
+        label += f" [{sample.observation_id}]"
+    return label
+
+
+# Longest grouped cover line; about 12 wrapped lines, well inside Excel's
+# 32,767-character cell and 409-point row limits.
+STATEMENT_MAX_CHARS = 1000
+
+
+def identified_statements(pairs: Iterable[tuple[str, str]], max_chars: int = STATEMENT_MAX_CHARS) -> list[str]:
+    """"<observations>: <text>" lines per distinct text, in first-seen order.
+
+    Only exact duplicates merge: identical text recorded on several
+    observations becomes one line naming each of them. A line that would pass
+    ``max_chars`` is split between observations, and each part repeats the text.
+    """
+    grouped: dict[str, list[str]] = {}
+    for label, text in pairs:
+        labels = grouped.setdefault(text, [])
+        if label not in labels:
+            labels.append(label)
+    lines = []
+    for text, labels in grouped.items():
+        part: list[str] = []
+        for label in labels:
+            if part and len("; ".join(part + [label])) + len(text) + 2 > max_chars:
+                lines.append(f"{'; '.join(part)}: {text}")
+                part = []
+            part.append(label)
+        lines.append(f"{'; '.join(part)}: {text}")
+    return lines
 
 
 @dataclass(frozen=True)
@@ -138,9 +218,28 @@ def _delta_heading(ratio_label: str, *, prefix: str = "", suffix: str = " (‰)"
     )
 
 
+def _symbol_heading(name: str, symbol: str):
+    """"<name>, <symbol>" with the quantity symbol in italics."""
+    return CellRichText(TextBlock(InlineFont(b=True, color="FFFFFFFF"), f"{name}, "),
+                        TextBlock(InlineFont(b=True, i=True, color="FFFFFFFF"), symbol))
+
+
 def _correction_heading():
-    return CellRichText(TextBlock(InlineFont(b=True, i=True, color="FFFFFFFF"), "K"),
-                        TextBlock(InlineFont(b=True, color="FFFFFFFF"), " factor"))
+    # The SSB mass-bias correction factor K = certified ratio / bracketing mean;
+    # named in full so it is not read as the coverage factor k (2026-12-14).
+    return _symbol_heading("Correction factor", "K")
+
+
+def _coverage_heading():
+    # The coverage factor k of U = k * u_c.
+    return _symbol_heading("Coverage factor", "k")
+
+
+#: Cycle statistics of a layer, named for what they are and which layer they
+#: describe (2026-12-14): the cycle SD, the standard error of the mean, twice
+#: that SE (a precision, not an expanded uncertainty) and the relative SD.
+def _cycle_stat_headings(layer: str) -> list[str]:
+    return [f"{layer} cycle SD", f"{layer} SE of mean", f"{layer} 2 × SE of mean", f"{layer} relative SD (%)"]
 
 
 def _table(ws, header_row, last_row, headers):
@@ -170,7 +269,9 @@ def _finish(ws) -> None:
     for column in range(1, ws.max_column + 1):
         values = [str(ws.cell(row, column).value or "") for row in range(1, min(ws.max_row, 80) + 1)]
         if ws.title != "Summary":
-            ws.column_dimensions[get_column_letter(column)].width = min(32, max(12, max(map(len, values), default=8) + 2))
+            # An observation ID (about 40 characters) keeps one line.
+            limit = 44 if OBSERVATION_ID_HEADING in values else 32
+            ws.column_dimensions[get_column_letter(column)].width = min(limit, max(12, max(map(len, values), default=8) + 2))
     for cells in ws:
         for cell in cells:
             cell.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
@@ -179,38 +280,68 @@ def _finish(ws) -> None:
                 magnitude = abs(cell.value)
                 places = max(0, 3 - math.floor(math.log10(magnitude))) if magnitude else 3
                 cell.number_format = "0." + "0" * places if places else "0"
-        ws.row_dimensions[cells[0].row].height = 60 if any(c.fill.fgColor.rgb == "002E75B6" for c in cells) else 32
+        if any(c.fill.fgColor.rgb == "002E75B6" for c in cells):
+            height = 60
+        else:
+            # One line per row unless a text cell wraps in its column.
+            lines = max((math.ceil(len(str(c.value)) / max(1, ws.column_dimensions[c.column_letter].width - 2))
+                         for c in cells if isinstance(c.value, str)), default=1)
+            height = min(409, max(20, 15 * lines + 5))
+        ws.row_dimensions[cells[0].row].height = height
     ws.page_setup.orientation = "landscape"
     ws.sheet_properties.pageSetUpPr.fitToPage = False
 
 
-def _summary(wb, result, processing_config, uncertainty_config, loaded_filename):
+def _summary(wb, result, processing_config, uncertainty_config, loaded_filename, reference_material=None):
     ws = wb.active
     ws.title = "Summary"
     has_ssb = any(s.ssb_results for s in result.samples)
     has_delta = any(s.delta_results for s in result.samples)
+    from config.reference_materials import get_all_certified_ratios, standard_uncertainty_from_values
+    # The session's material as the caller resolved it (the selected one, else
+    # the element's), as for the generic cover; then the configured one; the
+    # library default only when neither names a material.
+    session_material = reference_material or getattr(processing_config, "reference_material", None) or None
+    references = get_all_certified_ratios(result.element_symbol, crm_name=session_material)
+    if not (has_ssb or has_delta):
+        references = {}
+    # The name is taken from the records whose values are printed below.
+    # Certified values are listed for the ratios this report carries; the
+    # material's other certified ratios (an inverse, say) are not reported.
+    reported = set(_ratio_names(result))
+    references = {ratio: ref for ratio, ref in references.items() if ratio in reported} or references
+    material = ", ".join(sorted({reference.name for reference in references.values()})) or session_material
+    from file_io.run_information import export_utc, software_label
+    reporting_mode = getattr(uncertainty_config, "output_mode", "delta") if has_delta else "absolute_ratio"
+    blank_mode = getattr(processing_config, "blank_mode", None)
+    ssb_mode = getattr(processing_config, "ssb_mode", None)
     rows = [
         ("TraceISO Scientific Report", None),
         ("Source filename", loaded_filename),
-        ("Software version", APP_VERSION),
-        ("Exported UTC", datetime.now(timezone.utc).isoformat()),
+        # The same software and time wording as the JSON and CSV exports.
+        ("Software version", software_label()),
+        ("Exported UTC", export_utc()),
         ("Element", result.element_symbol),
         ("Workflow", "Standard-sample bracketing" if has_ssb else "Raw and blank-corrected ratios"),
-        ("Primary reporting mode", getattr(uncertainty_config, "output_mode", "delta") if has_delta else "absolute_ratio"),
-        ("Reference material", getattr(processing_config, "reference_material", None)),
+        ("Primary reporting mode", OUTPUT_MODE_NAMES.get(reporting_mode, reporting_mode)),
+        ("Reference material", material),
         ("Coverage method", {"fixed_k": "Fixed coverage factor", "welch_satterthwaite": "Welch–Satterthwaite"}.get(
             getattr(uncertainty_config, "coverage_method", None), getattr(uncertainty_config, "coverage_method", None))),
         ("Coverage factor k", getattr(uncertainty_config, "coverage_k", None)
          if getattr(uncertainty_config, "coverage_method", "fixed_k") == "fixed_k" else "Per result"),
-        ("Blank method", getattr(processing_config, "blank_mode", None)),
+        ("Blank method", BLANK_METHOD_NAMES.get(blank_mode, blank_mode)),
         ("Outlier method", getattr(processing_config, "filter_method", None)),
         ("Outlier threshold", getattr(processing_config, "get_active_filter_threshold", lambda: None)()),
-        ("SSB mode", getattr(processing_config, "ssb_mode", None)),
+        ("SSB mode", SSB_MODE_NAMES.get(ssb_mode, ssb_mode)),
         ("Drift", "Enabled" if getattr(getattr(processing_config, "drift", None), "enabled", False) else "Disabled"),
         ("Observations", len(result.samples)),
+        ("Observations by type", observation_counts_text(result)),
     ]
     if not has_ssb:
         rows = [r for r in rows if r[0] not in {"SSB mode", "Reference material"}]
+    # The contributors as the written budgets record them.
+    from file_io.run_information import contributor_cover_rows, contributor_summary
+    rows += contributor_cover_rows(contributor_summary(result))
     if result.element_symbol == "Pb":
         from domain.pb_correction_records import hg_records
         rows.append(("Hg correction requested", bool(getattr(processing_config, "apply_hg_interference_correction", False))))
@@ -219,10 +350,6 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename)
         rows += [("Hg correction evidence", text) for text in evidence]
     for row in rows:
         ws.append([literal_excel_text(v) if isinstance(v, str) else v for v in row])
-    from config.reference_materials import get_all_certified_ratios, standard_uncertainty_from_values
-    references = get_all_certified_ratios(result.element_symbol, crm_name=getattr(processing_config, "reference_material", None))
-    if not (has_ssb or has_delta):
-        references = {}
     for ratio, reference in references.items():
         ws.append((f"Reference ratio {format_isotope_label(ratio)}", reference.ratio))
         ws.cell(ws.max_row, 2).number_format = "0.###############"
@@ -236,6 +363,14 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename)
             for value in values:
                 ws.append((f"Reference ratio {format_isotope_label(ratio)}", value))
                 ws.cell(ws.max_row, 2).number_format = "0.###############"
+    # Recorded session warnings, then observation warnings with the
+    # observation they belong to; only exact duplicates are merged.
+    duplicates = Counter((s.name, s.run_number) for s in result.samples)
+    warnings = list(dict.fromkeys(result.warnings or []))
+    warnings += identified_statements(
+        (observation_label(s, duplicates), w) for s in result.samples for w in (s.warnings or []))
+    for warning in warnings:
+        ws.append(("Warning", literal_excel_text(warning)))
     ws["A1"].font = Font(bold=True, size=16, color="FFFFFF")
     ws["A1"].fill = PatternFill("solid", fgColor="1F4E78")
     ws["A1"].alignment = Alignment(vertical="center")
@@ -243,6 +378,13 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename)
     ws.column_dimensions["B"].width = 90
     ws.freeze_panes = "A2"
     _finish(ws)
+    left = Alignment(wrap_text=True, vertical="center", horizontal="left", indent=1)
+    for row in range(2, ws.max_row + 1):
+        # A label-and-value list reads from the left, unlike the centred tables.
+        for col in (1, 2):
+            ws.cell(row, col).alignment = left
+        if ws.cell(row, 1).value == "Coverage factor k":
+            ws.cell(row, 2).number_format = COVERAGE_FACTOR_FORMAT
 
 
 def _results(wb, result):
@@ -260,13 +402,13 @@ def _results(wb, result):
         ws.cell(row, 1, f"Ratio: {label}").font = Font(bold=True, color="FFFFFF")
         ws.cell(row, 1).fill = PatternFill("solid", fgColor="1F4E78")
         row += 1
-        headers = ["Sample", "Type", "Run", "Accepted n", f"Blank-corrected {label}", "SD", "SE", "2SE", "RSD (%)",
+        headers = ["Sample", "Type", "Run", "Accepted n", f"Blank-corrected {label}", *_cycle_stat_headings("Blank-corrected"),
                    f"SSB-corrected {label}", f"SSB-corrected {label} SD", f"SSB-corrected {label} SE", _correction_heading(), "Relative u_c(R_SSB) (‰)",
                    "Relative U(R_SSB) (‰)", "U(R_SSB)", _delta_heading(label),
                    _delta_heading(label, prefix="SD(", suffix=") (‰)"),
                    _delta_heading(label, prefix="SE(", suffix=") (‰)"),
                    _delta_heading(label, prefix="2SE(", suffix=") (‰)"),
-                   _delta_heading(label, prefix="U(", suffix=") (‰)"), "k", "Dominant uncertainty contributor"]
+                   _delta_heading(label, prefix="U(", suffix=") (‰)"), _coverage_heading(), "Dominant uncertainty contributor"]
         if has_drift:
             headers += [f"Drift-adjusted {label}", "Drift SD", "Drift SE",
                         "Relative u_c(R_drift) (‰)", "Relative U(R_drift) (‰)", "U(R_drift)"]
@@ -279,14 +421,16 @@ def _results(wb, result):
             if not has_delta and not has_drift:
                 columns = [i for i in columns if i not in (21, 22)]
             raw_start = len(headers)
-            headers += [f"Raw {label}", "Raw SD", "Raw SE", "Raw 2SE", "Raw RSD (%)"]
+            headers += [f"Raw {label}", *_cycle_stat_headings("Raw")]
             columns[4:4] = list(range(raw_start, raw_start + 5))
         hg_start = len(headers)
         if has_hg:
             headers += [f"Hg-corrected {label}", "Hg SD", "Hg SE", "Hg correction status"]
             insert = next((i for i, value in enumerate(columns) if value >= 9 and value < 23), len(columns))
             columns[insert:insert] = list(range(hg_start, hg_start + 4))
-        headers = [headers[i] for i in columns]
+        # The observation ID joins the row to the CSV and JSON (owner decision
+        # 5, 2026-12-14).
+        headers = [headers[i] for i in columns] + [OBSERVATION_ID_HEADING]
         _header(ws, row, headers)
         header_row = row
         row += 1
@@ -308,7 +452,10 @@ def _results(wb, result):
             values = [literal_excel_text(sample.name), literal_excel_text(sample.sample_type), sample.run_number,
                       ssb[5] if ssb_cd is not None else (bc[5] if bc[5] is not None else _stats(sample.ratios.get(ratio))[5]), *bc[:5], *ssb[:3],
                       _finite(((sample.ssb_results or {}).get(ratio, {}) or {}).get("k_factor")),
-                      uv[0], uv[1], report_uncertainty(uv[3]) if uv[3] is not None else None,
+                      # Reported, like U(R_SSB) beside them and the CSV's permil columns.
+                      report_uncertainty(uv[0]) if uv[0] is not None else None,
+                      report_uncertainty(uv[1]) if uv[1] is not None else None,
+                      report_uncertainty(uv[3]) if uv[3] is not None else None,
                       _finite(delta.get("delta")), _finite(delta.get("delta_sd")), _finite(delta.get("delta_se")),
                       _finite(delta.get("delta_2se")), report_uncertainty(delta_uv[5]) if delta_uv[5] is not None and delta else None,
                       _finite(budget.coverage_factor_k) if budget else None,
@@ -320,7 +467,9 @@ def _results(wb, result):
             if has_drift:
                 drift = _stats(None if blocked_hg else sample.drift_corrected_ratios.get(ratio))
                 drift_uv = _uncertainty_values(budget, drift[0])
-                values += [*drift[:3], drift_uv[0], drift_uv[1],
+                values += [*drift[:3],
+                           report_uncertainty(drift_uv[0]) if drift_uv[0] is not None else None,
+                           report_uncertainty(drift_uv[1]) if drift_uv[1] is not None else None,
                            report_uncertainty(drift_uv[3]) if drift_uv[3] is not None else None]
             if not has_ssb:
                 values += list(_stats(sample.ratios.get(ratio))[:5])
@@ -328,18 +477,44 @@ def _results(wb, result):
                 record = hg_records(sample).get(ratio)
                 values += list(_stats(sample.interference_corrected_ratios.get(ratio))[:3]) + [
                     literal_excel_text(f"{record.status}: {record.reason}" if record else "Not requested for this ratio")]
-            ws.append([values[i] for i in columns])
+            ws.append([values[i] for i in columns] + [literal_excel_text(sample.observation_id)])
             for cell in ws[row]:
                 if isinstance(cell.value, float):
                     magnitude = abs(cell.value)
                     decimals = max(0, 3 - math.floor(math.log10(magnitude))) if magnitude else 3
                     cell.number_format = "0." + "0" * min(decimals, 12) if decimals else "0"
             positions = {original: col for col, original in enumerate(columns, 1)}
-            for value_index, uncertainty_index in ((9, 15), (16, 20), (23, 28)):
+
+            def _twice(index):
+                value = _finite(values[index]) if index < len(values) else None
+                return 2.0 * value if value is not None else None
+
+            # Each mean is shown to the last digit of the 2SE beside it, so
+            # the measured precision is visible (14.7979, not 14.80). Where an
+            # expanded uncertainty is reported, _pair below takes precedence.
+            precision_pairs = [(4, values[7]), (9, _twice(11)), (16, values[19])]
+            if has_drift:
+                precision_pairs.append((23, _twice(25)))
+            if not has_ssb:
+                precision_pairs.append((raw_start, values[raw_start + 3]))
+            if has_hg:
+                precision_pairs.append((hg_start, _twice(hg_start + 2)))
+            for value_index, precision in precision_pairs:
+                if value_index in positions:
+                    show_to_precision(ws.cell(row, positions[value_index]), precision)
+            # Indices 23-28 are the drift columns only when there are drift
+            # columns; otherwise the Raw or Hg columns start at 23.
+            drift_pairs = ((23, 28),) if has_drift else ()
+            for value_index, uncertainty_index in ((9, 15), (16, 20), *drift_pairs):
                 if value_index in positions and uncertainty_index in positions:
                     _pair(ws.cell(row, positions[value_index]), ws.cell(row, positions[uncertainty_index]))
+            # Relative uncertainties carry their two reported significant figures.
+            for index in (13, 14, *((26, 27) if has_drift else ())):
+                if index in positions:
+                    cell = ws.cell(row, positions[index])
+                    show_to_precision(cell, cell.value)
             if 21 in positions:
-                ws.cell(row, positions[21]).number_format = "0.###"
+                ws.cell(row, positions[21]).number_format = COVERAGE_FACTOR_FORMAT
             row += 1
         _table(ws, header_row, row - 1, headers)
         row += 2
@@ -372,13 +547,16 @@ def _budget_detail(wb, result):
         row += 1
         headers = ["Sample", "Run", "Preceding standard mean", "Preceding standard SE", "Following standard mean",
                    "Following standard SE", "Bracketing mean", "R_SSB", "SE(R_SSB)"]
-        headers += [f"{format_contributor_name(n)} (‰)" for n in contributors]
-        headers += ["Relative u_c(R_SSB) (‰)", "Relative U(R_SSB) (‰)", "k", "u_c(R_SSB)", "U(R_SSB)", "u_c(δ) (‰)", "U(δ) (‰)"]
+        # Each contributor column holds that contributor's relative standard
+        # uncertainty, not a precision statistic (2026-12-14).
+        headers += [f"{format_contributor_name(n)}: relative u (‰)" for n in contributors]
+        headers += ["Relative u_c(R_SSB) (‰)", "Relative U(R_SSB) (‰)", _coverage_heading(), "u_c(R_SSB)", "U(R_SSB)", "u_c(δ) (‰)", "U(δ) (‰)"]
         if not has_delta:
             headers = headers[:-2]
         if not has_ssb:
             headers = headers[:2] + headers[7:]
-            headers = [h.replace("R_SSB", "R_blank") for h in headers]
+            headers = [h.replace("R_SSB", "R_blank") if isinstance(h, str) else h for h in headers]
+        headers.append(OBSERVATION_ID_HEADING)
         _header(ws, row, headers)
         header_row = row
         row += 1
@@ -410,7 +588,17 @@ def _budget_detail(wb, result):
                 values = values[:-2]
             if not has_ssb:
                 values = values[:2] + values[7:]
-            ws.append(values)
+            ws.append(values + [literal_excel_text(sample.observation_id)])
+            # Means and ratios to the last digit of their SE (two significant
+            # figures), not to a fixed four significant figures.
+            ratio_col = 8 if has_ssb else 3
+            if has_ssb:
+                show_to_precision(ws.cell(row, 3), values[3])
+                show_to_precision(ws.cell(row, 5), values[5])
+                bracket_se = [se for se in (_finite(values[3]), _finite(values[5])) if se is not None]
+                show_to_precision(ws.cell(row, 7), max(bracket_se) if bracket_se else None)
+            show_to_precision(ws.cell(row, ratio_col), values[ratio_col])
+            ws.cell(row, ratio_col + 1 + len(contributors) + 3).number_format = COVERAGE_FACTOR_FORMAT
             row += 1
         _table(ws, header_row, row - 1, headers)
         row += 2
@@ -493,10 +681,12 @@ def _cycle_data(wb, result):
 def export_ssb_report(result: ProcessingResult, *, options: SSBReportOptions,
                       cycle_result: Optional[ProcessingResult] = None,
                       processing_config=None, uncertainty_config=None,
-                      loaded_filename: Optional[str] = None, provenance=None, include_metadata_sheets=True) -> BytesIO:
+                      loaded_filename: Optional[str] = None, provenance=None, include_metadata_sheets=True,
+                      reference_material: Optional[str] = None) -> BytesIO:
+    """``reference_material`` is the session's resolved material for the cover."""
     wb = Workbook()
     wb._traceiso_include_metadata_sheets = include_metadata_sheets
-    _summary(wb, result, processing_config, uncertainty_config, loaded_filename)
+    _summary(wb, result, processing_config, uncertainty_config, loaded_filename, reference_material)
     _results(wb, result)
     has_detail = ssb_has_detail(result)
     if options.include_uncertainty_detail and has_detail:

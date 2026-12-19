@@ -10,6 +10,7 @@ from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
 from domain.models import Sample
 from domain.filters.outlier import get_filtered_values, sample_cycle_key
 from domain.ratio_selection import select_best_ratio_layer
+from domain.uncertainty.scope import delta_expanded_uncertainty_permil
 from ui.config_plotly import (
     BALANCED_DISTRIBUTION_MIN_HEIGHT,
     PLOTLY_ANNOTATION_FONT_SIZE,
@@ -303,7 +304,7 @@ def _get_valid_values(
     filter_method: str = "None",
     filter_threshold: float = DEFAULT_OUTLIER_THRESHOLD_SD,
 ):
-    """Get valid values from ratio data, with cycle-range-aware re-filtering."""
+    """Get valid values from ratio data inside the active cycle window."""
     return get_filtered_values(
         ratio_data.values,
         ratio_data.mask,
@@ -398,9 +399,10 @@ def build_delta_metrics(
 
     Mirrors :func:`build_ratio_metrics` but draws delta statistics from the
     runtime delta map (preferred) or the stored ``sample.delta_results``.
-    The ``error_expanded`` metric is the full Engine B GUM expanded
-    uncertainty of the delta value in permil (``expanded_abs``),
-    taken from the runtime uncertainty budget. Only samples with a
+    The ``error_expanded`` metric is the expanded GUM uncertainty of the
+    delta in permil, taken from the runtime uncertainty budget only when that
+    budget reports the delta (see ``delta_expanded_uncertainty_permil``);
+    otherwise it is NaN and no Reported U bar is drawn. Only samples with a
     resolvable delta (typically SMP) are included.
     """
     from domain.runtime_delta import lookup_runtime_delta
@@ -441,16 +443,16 @@ def build_delta_metrics(
             continue
 
         budget = _lookup_uncertainty_budget(uncertainty_overrides, sample, ratio_name)
-        # ``expanded_abs`` is the expanded uncertainty of the reported delta
-        # measurand. ``expanded_rel_permil`` is relative to the basis ratio and
-        # omits the sample/reference scale factor when that factor is not one.
-        expanded_permil = (
-            float(getattr(budget, "expanded_abs", np.nan))
-            if budget is not None else np.nan
-        )
+        # Only a delta budget carries ``expanded_abs`` in permil. An
+        # absolute-ratio budget (e.g. calibrated Pb) carries it in ratio units,
+        # so the run gets no Reported U bar rather than a ratio U drawn as ‰.
+        # ``expanded_rel_permil`` is relative to the basis ratio and omits the
+        # sample/reference scale factor, so it is not a substitute.
+        delta_u = delta_expanded_uncertainty_permil(budget)
+        expanded_permil = delta_u if delta_u is not None else np.nan
         expanded_k = (
             float(getattr(budget, "coverage_factor_k", np.nan))
-            if budget is not None else np.nan
+            if delta_u is not None else np.nan
         )
 
         key = sample.observation_id
@@ -921,7 +923,6 @@ def create_rsd_comparison_chart(
 
     names = []
     rsds = []
-    colors = []
     sample_types = []
     for sample in sorted_samples:
         metric = _metric_for_sample(metrics, sample, sorted_samples)
@@ -931,77 +932,73 @@ def create_rsd_comparison_chart(
             continue
         names.append(metric.get("display_label", sample.name))
         rsds.append(metric["rsd_pct"])
-        sample_types.append(metric["sample_type"])
-        colors.append(_sample_type_color(theme, metric["sample_type"]))
+        # Aliases (STANDARD, BLANK) and any other label map to a drawn type.
+        sample_types.append(theme.normalize_sample_type(metric["sample_type"]))
 
     if not names:
         return _empty_annotated_figure("No samples with sufficient data to calculate RSD.", height=height)
 
-    has_blank_axis = "BLK" in sample_types
-    std_names = [name for name, stype in zip(names, sample_types) if stype == "STD"]
-    std_rsds = [rsd for rsd, stype in zip(rsds, sample_types) if stype == "STD"]
-    smp_names = [name for name, stype in zip(names, sample_types) if stype == "SMP"]
-    smp_rsds = [rsd for rsd, stype in zip(rsds, sample_types) if stype == "SMP"]
-    blank_names = [name for name, stype in zip(names, sample_types) if stype == "BLK"]
-    blank_rsds = [rsd for rsd, stype in zip(rsds, sample_types) if stype == "BLK"]
-    blank_colors = [color for color, stype in zip(colors, sample_types) if stype == "BLK"]
+    blank_only = all(stype == "BLK" for stype in sample_types)
+    # Blanks take the right-hand axis only when other runs share the chart;
+    # a blank-only view uses the left-hand axis alone.
+    has_blank_axis = "BLK" in sample_types and not blank_only
     blank_axis_color = theme.sample_color("BLK")
 
-    if std_names:
+    # Values actually drawn on each axis: each median is taken from these.
+    primary_rsds: List[float] = []
+    blank_rsds: List[float] = []
+    primary_types: List[str] = []
+    for stype in ("STD", "SMP", "QC", "BLK"):
+        type_names = [name for name, t in zip(names, sample_types) if t == stype]
+        if not type_names:
+            continue
+        type_rsds = [rsd for rsd, t in zip(rsds, sample_types) if t == stype]
+        on_blank_axis = stype == "BLK" and has_blank_axis
+        (blank_rsds if on_blank_axis else primary_rsds).extend(type_rsds)
+        if not on_blank_axis:
+            primary_types.append(stype)
         fig.add_trace(go.Bar(
-            x=std_names,
-            y=std_rsds,
+            x=type_names,
+            y=type_rsds,
             base=0,
-            marker_color=_sample_type_color(theme, "STD"),
+            marker_color=_sample_type_color(theme, stype),
             width=0.32,
-            yaxis="y",
+            yaxis="y2" if on_blank_axis else "y",
             hovertemplate="<b>%{x}</b><br>RSD: %{y:.4f}%<extra></extra>",
             showlegend=True,
-            name="STD",
-        ))
-    if smp_names:
-        fig.add_trace(go.Bar(
-            x=smp_names,
-            y=smp_rsds,
-            base=0,
-            marker_color=_sample_type_color(theme, "SMP"),
-            width=0.32,
-            yaxis="y",
-            hovertemplate="<b>%{x}</b><br>RSD: %{y:.4f}%<extra></extra>",
-            showlegend=True,
-            name="SMP",
-        ))
-    if blank_names:
-        fig.add_trace(go.Bar(
-            x=blank_names,
-            y=blank_rsds,
-            base=0,
-            marker_color=blank_colors,
-            width=0.32,
-            yaxis="y2" if has_blank_axis else "y",
-            hovertemplate="<b>%{x}</b><br>RSD: %{y:.4f}%<extra></extra>",
-            showlegend=True,
-            name="BLK",
+            name=stype,
         ))
 
-    # Median line
-    median_rsd = np.median(rsds)
-    fig.add_hline(
-        y=median_rsd,
-        line_dash="dash",
-        line_color=palette.guide_bounds,
-        line_width=1,
-    )
-    fig.add_annotation(
-        text=f"Median: {median_rsd:.4f}%",
-        xref="x domain", yref="y domain",
-        x=1, y=1,
-        xanchor="right", yanchor="top",
-        showarrow=False,
-        font=dict(size=PLOTLY_ANNOTATION_FONT_SIZE),
-    )
+    def _add_median(values, *, yref, label, corner, color):
+        median_rsd = float(np.median(values))
+        # An explicit shape: add_hline would always draw against ``y``.
+        fig.add_shape(
+            type="line",
+            xref="x domain", x0=0, x1=1,
+            yref=yref, y0=median_rsd, y1=median_rsd,
+            line=dict(dash="dash", color=color, width=1),
+        )
+        fig.add_annotation(
+            text=f"{label}: {median_rsd:.4f}%",
+            xref="x domain", yref="y domain",
+            x=0 if corner == "left" else 1, y=1,
+            xanchor=corner, yanchor="top",
+            showarrow=False,
+            font=dict(size=PLOTLY_ANNOTATION_FONT_SIZE),
+        )
 
-    primary_max = max(std_rsds + smp_rsds) if (std_rsds or smp_rsds) else 0.0
+    if has_blank_axis:
+        # Opposite corners, so the two labels stay apart in the export style.
+        # The left label names only the types drawn on the left-hand axis.
+        _add_median(primary_rsds, yref="y", label=f"Median ({'/'.join(primary_types)})",
+                    corner="left", color=palette.guide_bounds)
+        _add_median(blank_rsds, yref="y2", label="Median (BLK)",
+                    corner="right", color=blank_axis_color)
+    else:
+        _add_median(primary_rsds, yref="y", label="Median",
+                    corner="right", color=palette.guide_bounds)
+
+    primary_max = max(primary_rsds) if primary_rsds else 0.0
     blank_max = max(blank_rsds) if blank_rsds else 0.0
     primary_upper = primary_max * 1.1 if primary_max > 0 else 1.0
     blank_upper = blank_max * 1.1 if blank_max > 0 else 1.0
@@ -1021,7 +1018,10 @@ def create_rsd_comparison_chart(
             title_font=dict(size=PLOTLY_AXIS_TITLE_FONT_SIZE),
         ),
         yaxis=dict(
-            title=dict(text="RSD (%)", font=dict(size=PLOTLY_AXIS_TITLE_FONT_SIZE)),
+            title=dict(
+                text="Blank RSD (%)" if blank_only else "RSD (%)",
+                font=dict(size=PLOTLY_AXIS_TITLE_FONT_SIZE),
+            ),
             range=[0, primary_upper],
             rangemode="nonnegative",
             showgrid=False,

@@ -4,6 +4,7 @@ Processing settings panel for TraceISO.
 Element-driven settings that adapt based on detected ElementConfig.
 """
 
+import math
 from typing import Optional
 
 import streamlit as st
@@ -30,6 +31,7 @@ from domain.ratio_utils import (
     element_symbol_from_isotope,
     normalize_ratio_name,
     normalize_ratio_token,
+    parse_isotope_ratio,
 )
 from ui.state import get_state
 from ui.formatting import format_reference_value
@@ -74,6 +76,22 @@ def _get_missing_isotopes_for_ratio(
 
 
 _CUSTOM_RATIO_LABEL = "Custom\u2026"
+
+# Names of settings whose displayed entry is invalid in this render. Rebuilt on
+# every render of the panel; the Run panel disables execution while it is set.
+SETTINGS_INPUT_ERRORS_KEY = "_settings_input_errors"
+
+
+def record_settings_input_error(setting: str) -> None:
+    errors = list(st.session_state.get(SETTINGS_INPUT_ERRORS_KEY) or [])
+    if setting not in errors:
+        errors.append(setting)
+    st.session_state[SETTINGS_INPUT_ERRORS_KEY] = errors
+
+
+def settings_input_errors() -> list[str]:
+    """Settings currently showing an invalid entry (empty when all are valid)."""
+    return list(st.session_state.get(SETTINGS_INPUT_ERRORS_KEY) or [])
 
 
 def _render_sr_normalization_ratio(
@@ -123,11 +141,20 @@ def _render_normalization_ratio_selector(
     element_default_ratio: Optional[str],
     key_prefix: str,
     help_text: str,
+    detected_isotopes: Optional[set[str]] = None,
+    required_element: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Render a normalization-ratio selector with free-text custom input.
 
     Returns ``(selected_ratio, normalization_ratio_override)`` where the
     override is ``None`` when the selection matches the element default.
+
+    A custom entry must name two different isotopes; when the loaded file's
+    isotopes are known, both must be among them (the same rule the custom-ratio
+    creator applies). With ``required_element`` both isotopes must also be of
+    that element (Tl for Pb–Tl: a measured pair such as 208Pb/203Tl is not a
+    normalization ratio). An invalid entry keeps the last valid ratio and blocks
+    Execute. An empty box keeps the saved ratio in use and blocks nothing.
     """
     options = list(available_ratios) + [_CUSTOM_RATIO_LABEL]
 
@@ -146,32 +173,161 @@ def _render_normalization_ratio_selector(
         help=help_text,
     )
 
+    def _result(ratio: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+        if ratio is None:
+            return None, None
+        return ratio, (None if ratio == element_default_ratio else ratio)
+
     if choice == _CUSTOM_RATIO_LABEL:
+        example = element_default_ratio or (
+            available_ratios[0] if available_ratios else "Numerator/Denominator"
+        )
         custom_default = (
             previous_ratio
             if previous_ratio is not None and previous_ratio not in available_ratios
             else ""
         )
         custom_text = st.text_input(
-            "Enter ratio (e.g. 84Sr/88Sr)",
+            f"Enter ratio (e.g. {example})",
             value=custom_default,
             key=f"{key_prefix}_custom_norm_ratio",
-            help="Type any isotope ratio in numerator/denominator format.",
+            help=f"Type an isotope ratio as numerator/denominator, for example {example}.",
         ).strip()
-        normalized = normalize_ratio_name(custom_text)
-        if normalized and normalized.count("/") == 1:
-            selected = normalized
-        else:
-            if custom_text:
-                st.error("Invalid ratio format. Use the form: 84Sr/88Sr")
-            selected = available_ratios[0] if available_ratios else element_default_ratio
+        if not custom_text:
+            # Nothing typed yet: the saved ratio is still the one that runs, so
+            # say so instead of blocking Execute.
+            st.caption(
+                f"Type a ratio to use instead. Until then {previous_ratio} stays in use."
+                if previous_ratio else "Type a ratio as numerator/denominator."
+            )
+            return _result(previous_ratio)
+        parsed = parse_isotope_ratio(custom_text)
+        missing = (
+            _get_missing_isotopes_for_ratio(parsed, detected_isotopes)
+            if parsed is not None and detected_isotopes else []
+        )
+        wrong_element = (
+            parsed is not None
+            and required_element is not None
+            and any(
+                element_symbol_from_isotope(isotope) != required_element
+                for isotope in parsed.split("/", 1)
+            )
+        )
+        if parsed is None or missing or wrong_element:
+            # Keep the last valid ratio rather than substituting another one,
+            # and block Run until the displayed entry is valid.
+            kept = f" Until then the last valid ratio ({previous_ratio}) is kept." if previous_ratio else ""
+            message = (
+                f"Enter both isotopes as numerator/denominator, for example {example}."
+                f"{kept} Execute Data Reduction is unavailable until this is fixed."
+            )
+            if parsed is None:
+                reason = f"'{custom_text}' is not an isotope ratio."
+            elif missing:
+                reason = (
+                    f"'{custom_text}' uses {', '.join(missing)}, which "
+                    f"{'is' if len(missing) == 1 else 'are'} not measured in this file."
+                )
+            else:
+                reason = (
+                    f"'{custom_text}' is not a {required_element} ratio; both isotopes "
+                    f"must be {required_element}."
+                )
+            st.error(f"{reason} {message}")
+            record_settings_input_error("Normalization ratio")
+            return _result(previous_ratio)
+        selected = parsed
     else:
         selected = choice
 
-    if selected is None:
-        return None, None
-    override = None if selected == element_default_ratio else selected
-    return selected, override
+    return _result(selected)
+
+
+def _render_tl_reference_value(
+    selected_ratio: Optional[str],
+    managed_value: Optional[float],
+    saved_override: Optional[float],
+    *,
+    ratio_changed: bool,
+    key_prefix: str,
+    label: str,
+    help_text: str,
+    missing_message: str,
+) -> Optional[float]:
+    """Render the accepted-value input for one Tl pair; return its session override.
+
+    A saved override belongs to the pair it was entered with, so it is dropped
+    as soon as the pair changes. The widgets are keyed by the pair as well:
+    Streamlit keeps a keyed widget's value and ignores ``value=``, so a shared
+    key would carry one pair's number over to the next. ``None`` means "use
+    the managed value", or, without one, that no value is set.
+    """
+    from domain.pb_tl_normalization_reference import MIN_PB_TL_REFERENCE_VALUE
+
+    pair_key = str(selected_ratio or "").replace("/", "_")
+    carried = None if ratio_changed else saved_override
+    effective = carried if carried is not None else managed_value
+
+    if effective is None:
+        st.warning(missing_message)
+        text = st.text_input(
+            label,
+            value="",
+            placeholder=f"accepted value of {selected_ratio}",
+            key=f"{key_prefix}_norm_value_text_{pair_key}",
+            help=help_text,
+        ).strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed) and parsed >= MIN_PB_TL_REFERENCE_VALUE:
+            return parsed
+        st.error(
+            f"The Tl reference value must be a finite number of at least "
+            f"{MIN_PB_TL_REFERENCE_VALUE:g}."
+        )
+        record_settings_input_error("Normalization value")
+        return None
+
+    entered = st.number_input(
+        label,
+        min_value=MIN_PB_TL_REFERENCE_VALUE,
+        value=float(effective),
+        step=0.000001,
+        format="%.12f",
+        key=f"{key_prefix}_norm_value_num_{pair_key}",
+        help=help_text,
+    )
+    if managed_value is not None and abs(entered - managed_value) < 1e-15:
+        return None
+    return float(entered)
+
+
+def _check_pb_tl_reference_runnable(
+    element_config: ElementConfig,
+    ratio_override: Optional[str],
+    value_override: Optional[float],
+) -> None:
+    """Block Execute when processing would refuse the Pb–Tl reference.
+
+    Asks the resolver the pipeline uses, so the panel blocks exactly the
+    sessions the domain would refuse: a pair that is not two Tl isotopes, or
+    one with no entered or recorded value of its own.
+    """
+    from domain.pb_tl_normalization_reference import (
+        PbTlNormalizationError,
+        resolve_pb_tl_normalization_reference,
+    )
+
+    try:
+        resolve_pb_tl_normalization_reference(element_config, ratio_override, value_override)
+    except PbTlNormalizationError as exc:
+        st.error(f"{exc} Execute Data Reduction is unavailable until this is fixed.")
+        record_settings_input_error("Normalization value")
 
 
 def _get_managed_normalization_value(
@@ -183,6 +339,13 @@ def _get_managed_normalization_value(
     element_default = normalize_ratio_name(element_config.normalization_ratio)
     if normalized is None:
         return None
+    if element_config.symbol == "Pb":
+        # The pipeline and Engine C read the same resolver, so what this
+        # panel shows is the value processing uses (or refuses without).
+        from domain.pb_tl_normalization_reference import managed_pb_tl_normalization_value
+
+        managed = managed_pb_tl_normalization_value(element_config, normalized)
+        return None if managed is None else managed[0]
     if normalized == element_default and element_config.normalization_value is not None:
         return element_config.normalization_value
 
@@ -228,6 +391,9 @@ def render_processing_settings(
     """
     if show_heading:
         st.subheader("Data Reduction Parameters")
+
+    # Rebuilt by the controls below; an entry fixed since the last render clears.
+    st.session_state.pop(SETTINGS_INPUT_ERRORS_KEY, None)
 
     if element_config is None:
         st.info("Upload a file to configure processing settings.")
@@ -329,7 +495,10 @@ def render_processing_settings(
             help=(
                 "Choose the HDF5 data stream used for ratios and intensities. "
                 "Automatic uses instrument-corrected data when available and otherwise "
-                "uses the raw stream."
+                "uses the raw stream. Changing this rereads the file and clears the "
+                "processed result. Sample types, Include settings and calibration "
+                "standards are kept; manual cycle exclusions, cycle windows, custom "
+                "ratios and per-sample uncertainty settings are reset."
             ),
         )
 
@@ -345,7 +514,15 @@ def render_processing_settings(
         # Reference Material dropdown
         crm_names = get_crm_names(element_config.symbol)
         if crm_names:
-            current_rm = element_config.reference_material or crm_names[0]
+            # The saved choice wins when it is still one of this element's
+            # materials; otherwise the element default. (Initializing from the
+            # default alone overwrote a saved non-default material whenever the
+            # widget was re-created, e.g. after a file load.)
+            current_rm = (
+                current_config.reference_material
+                if current_config.reference_material in crm_names
+                else element_config.reference_material or crm_names[0]
+            )
             if element_config.symbol == "Pb":
                 # Preserve the active K reference when consolidating older sessions
                 # that carried two different Pb reference selections.
@@ -381,9 +558,6 @@ def render_processing_settings(
                     "correction or standard-sample bracketing and supply its Type B uncertainty."
                 ),
             )
-            st.caption(
-                "Reference-material values and uncertainty provenance are shown below."
-            )
 
             # Show certified values for selected RM
             crm_ratios = get_crm_ratios(element_config.symbol, selected_rm)
@@ -397,7 +571,7 @@ def render_processing_settings(
                     (record.ratio, record.uncertainty, record.k),
                 )
             if crm_ratios:
-                with st.expander("Certified/assigned values", expanded=False):
+                with st.expander("Assigned values and uncertainty provenance", expanded=False):
                     for ratio_name, ratio_payload in crm_ratios.items():
                         # Backward/forward compatible with CRM tuple shapes:
                         # (value, unc) or (value, unc, k)
@@ -633,6 +807,8 @@ def render_processing_settings(
                     element_default_ratio,
                     key_prefix,
                     "Select the Tl ratio used to estimate the Russell-law mass-bias factor for Pb.",
+                    detected_isotopes=detected_isotopes,
+                    required_element="Tl",
                 )
                 missing_norm_isotopes = _get_missing_isotopes_for_ratio(
                     selected_norm_ratio,
@@ -647,52 +823,20 @@ def render_processing_settings(
                     selected_norm_ratio,
                     element_config,
                 )
-                ratio_changed = selected_norm_ratio != previous_norm_ratio
-                effective_norm_value = (
-                    current_config.normalization_value_override
-                    if current_config.normalization_value_override is not None and not ratio_changed
-                    else managed_norm_value
+                normalization_value_override = _render_tl_reference_value(
+                    selected_norm_ratio,
+                    managed_norm_value,
+                    current_config.normalization_value_override,
+                    ratio_changed=selected_norm_ratio != previous_norm_ratio,
+                    key_prefix=key_prefix,
+                    label=f"External Normalization Value ({selected_norm_ratio})",
+                    help_text="Accepted value of the selected Tl normalization ratio used in Russell's law for Pb.",
+                    missing_message=(
+                        f"No accepted value is recorded for {selected_norm_ratio}. "
+                        "Enter it below to process with Tl normalization; a value "
+                        "recorded for another Tl ratio is not used."
+                    ),
                 )
-
-                if effective_norm_value is None:
-                    st.warning(
-                        "External-normalization value is not configured. "
-                        "Enter a value below to process with Tl normalization."
-                    )
-                    norm_text = st.text_input(
-                        f"External Normalization Value ({selected_norm_ratio})",
-                        value="",
-                        placeholder="e.g. 2.38714",
-                        key=f"{key_prefix}_norm_value_text",
-                        help="Accepted value of the selected Tl normalization ratio used in Russell's law for Pb.",
-                    ).strip()
-                    if norm_text:
-                        try:
-                            parsed_norm = float(norm_text)
-                            if parsed_norm > 0:
-                                normalization_value_override = parsed_norm
-                            else:
-                                normalization_value_override = None
-                                st.error("Normalization value must be greater than 0.")
-                        except ValueError:
-                            normalization_value_override = None
-                            st.error("Normalization value must be numeric.")
-                    else:
-                        normalization_value_override = None
-                else:
-                    entered_norm = st.number_input(
-                        f"External Normalization Value ({selected_norm_ratio})",
-                        min_value=0.000000000001,
-                        value=float(effective_norm_value),
-                        step=0.000001,
-                        format="%.12f",
-                        key=f"{key_prefix}_norm_value_num",
-                        help="Accepted value of the selected Tl normalization ratio used in Russell's law for Pb.",
-                    )
-                    if managed_norm_value is not None and abs(entered_norm - managed_norm_value) < 1e-15:
-                        normalization_value_override = None
-                    else:
-                        normalization_value_override = entered_norm
 
                 active_norm_value = (
                     normalization_value_override
@@ -707,6 +851,9 @@ def render_processing_settings(
                 st.caption(
                     f"Using Russell's law: {selected_norm_ratio} = "
                     f"{active_norm_text}"
+                )
+                _check_pb_tl_reference_runnable(
+                    element_config, normalization_ratio_override, normalization_value_override,
                 )
 
                 # Hg interference correction (requires 202Hg channel)
@@ -754,6 +901,12 @@ def render_processing_settings(
                         "\u26a0 202Hg not detected \u2014 Hg correction is unavailable. "
                         "The saved request is retained until data with the monitor are loaded."
                     )
+                elif not apply_hg_interference:
+                    # On SSB the Tl reference serves only the Hg subtraction
+                    # (pipeline: _pb_ssb_hg_correction runs only when Hg is
+                    # requested), so its controls and messages wait for Hg; the
+                    # saved Tl settings are returned unchanged.
+                    pass
                 elif {"203Tl", "205Tl"}.issubset(detected_isotopes):
                     st.caption(
                         "Tl-assisted Hg subtraction is used automatically for observations "
@@ -765,40 +918,29 @@ def render_processing_settings(
                         element_default_ratio,
                         key_prefix,
                         "Select the accepted Tl ratio used only to mass-bias-correct the Hg subtraction.",
+                        detected_isotopes=detected_isotopes,
+                        required_element="Tl",
                     )
                     managed_norm_value = _get_managed_normalization_value(
                         selected_norm_ratio, element_config
                     )
-                    ratio_changed = selected_norm_ratio != previous_norm_ratio
-                    effective_norm_value = (
-                        current_config.normalization_value_override
-                        if current_config.normalization_value_override is not None and not ratio_changed
-                        else managed_norm_value
+                    normalization_value_override = _render_tl_reference_value(
+                        selected_norm_ratio,
+                        managed_norm_value,
+                        current_config.normalization_value_override,
+                        ratio_changed=selected_norm_ratio != previous_norm_ratio,
+                        key_prefix=key_prefix,
+                        label=f"Tl Reference Value for Hg Correction ({selected_norm_ratio})",
+                        help_text=(
+                            "Accepted Tl ratio used for the Hg mass-bias factor only; "
+                            "Pb remains corrected by standard-sample bracketing."
+                        ),
+                        missing_message=(
+                            f"No accepted value is recorded for {selected_norm_ratio}. Until one "
+                            "is entered below, Tl-bearing observations make the requested Hg "
+                            "correction unavailable."
+                        ),
                     )
-                    if effective_norm_value is None:
-                        st.warning(
-                            "The Tl reference value is unresolved; Tl-bearing observations "
-                            "will make the requested Hg correction unavailable."
-                        )
-                    else:
-                        entered_norm = st.number_input(
-                            f"Tl Reference Value for Hg Correction ({selected_norm_ratio})",
-                            min_value=0.000000000001,
-                            value=float(effective_norm_value),
-                            step=0.000001,
-                            format="%.12f",
-                            key=f"{key_prefix}_norm_value_num",
-                            help=(
-                                "Accepted Tl ratio used for the Hg mass-bias factor only; "
-                                "Pb remains corrected by standard-sample bracketing."
-                            ),
-                        )
-                        normalization_value_override = (
-                            None
-                            if managed_norm_value is not None
-                            and abs(entered_norm - managed_norm_value) < 1e-15
-                            else entered_norm
-                        )
                 elif not any(str(iso).endswith("Tl") for iso in detected_isotopes):
                     st.caption(
                         "Tl is absent, so Hg subtraction uses the managed natural 204Hg/202Hg ratio."

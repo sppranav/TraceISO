@@ -403,7 +403,7 @@ def compute_budget_ssb(
         u_blank_rel_permil = joint.u_blank_rel * 1000 if joint else 0.0
         u_blank_dof = joint.u_blank_dof if joint else float("inf")
         u_blank_missing_reason = "" if joint and joint.blank_inputs else "not_applicable:no recorded blank subtraction"
-        blank_description = "Joint target/bracket blank propagation by observation identity; distinct observations assumed independent. First-order sensitivities of the mean cycle ratio; SD/SE as configured. Reference: JCGM 100:2008 section 5.2." + describe_blank_input_model(uncertainty_config.blank_uncertainty_input, min((b.n_pairs for b in joint.blank_inputs), default=0) if joint else 0)
+        blank_description = "Joint target/bracket blank propagation by observation identity; distinct observations assumed independent. First-order sensitivities of the mean cycle ratio; SD/SE as configured. Reference: JCGM 100:2008 section 5.2. " + describe_blank_input_model(uncertainty_config.blank_uncertainty_input, min((b.n_pairs for b in joint.blank_inputs), default=0) if joint else 0)
 
     blank_not_applicable = ""
     blank_available = u_blank_abs > 0

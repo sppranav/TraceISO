@@ -19,7 +19,6 @@ from config.contributor_names import LABEL_U_PREC
 
 from config.crm_schema import UnassignedUncertaintyError
 from config.reference_materials import (
-    get_internal_normalization,
     get_natural_ratio_record,
     require_isotope_mass,
     require_natural_ratio,
@@ -41,6 +40,10 @@ from domain.filters.outlier import (
 )
 from domain.models import Sample, UncertaintyBudget, UncertaintyContributor
 from domain.pb_calibration_records import governing_calibration_record
+from domain.pb_tl_normalization_reference import (
+    active_pb_tl_normalization_ratio,
+    resolve_pb_tl_normalization_reference,
+)
 from domain.output_scale import (
     INPUT_LAYER_NORMALIZED,
     resolve_output_scale,
@@ -687,35 +690,21 @@ def _resolve_active_pb_tl_normalization_ratio_name(
     processing_config: ProcessingConfig,
     element_config: ElementConfig,
 ) -> str:
-    ratio_name = processing_config.normalization_ratio_override or element_config.normalization_ratio
-    ratio_name = ratio_name or "205Tl/203Tl"
-    normalized = normalize_ratio_name(ratio_name)
-    if not normalized or normalized.count("/") != 1:
-        raise ValueError("A valid Pb Tl normalization ratio is required.")
-    return normalized
+    return active_pb_tl_normalization_ratio(
+        element_config, processing_config.normalization_ratio_override,
+    )
 
 
 def _resolve_active_pb_tl_normalization_value(
     processing_config: ProcessingConfig,
     element_config: ElementConfig,
 ) -> float:
-    if processing_config.normalization_value_override is not None:
-        return float(processing_config.normalization_value_override)
-
-    if element_config.normalization_value is not None and element_config.normalization_value > 0:
-        return float(element_config.normalization_value)
-
-    ratio_name = _resolve_active_pb_tl_normalization_ratio_name(
-        processing_config,
+    """The accepted Tl value the pipeline used: same shared resolver, same refusal."""
+    return resolve_pb_tl_normalization_reference(
         element_config,
-    )
-    managed = get_internal_normalization("Tl")
-    if managed is not None:
-        managed_ratio_name, managed_value = managed
-        if normalize_ratio_name(managed_ratio_name) == ratio_name:
-            return float(managed_value)
-
-    return float(require_natural_ratio("Tl", ratio_name)[0])
+        processing_config.normalization_ratio_override,
+        processing_config.normalization_value_override,
+    ).value
 
 
 def resolve_pb_tl_normalization_standard_uncertainty(
@@ -726,6 +715,14 @@ def resolve_pb_tl_normalization_standard_uncertainty(
 
     A positive session value overrides the managed reference-data uncertainty.
     The UI stores this as an absolute standard uncertainty, not expanded U.
+
+    The session value applies only to the pair it was entered for
+    (``pb_tl_norm_ratio_u_ratio_name``). An absolute uncertainty does not
+    carry over to the reciprocal or another pair, so a mismatch raises and the
+    contributor is reported unavailable. An empty pair name is a record from
+    before the pair was stored. The input was then labelled with the active
+    pair, so the value applies to the active pair of the same configuration.
+    An active pair that cannot be resolved is refused by the caller's resolver.
     """
     override = float(getattr(uncertainty_config, "pb_tl_norm_ratio_u_abs", 0.0) or 0.0)
     if np.isfinite(override) and override > 0.0:
@@ -734,6 +731,14 @@ def resolve_pb_tl_normalization_standard_uncertainty(
         )):
             raise UnassignedUncertaintyError(
                 "User-provided Tl standard uncertainty requires a justification and source for the audit trail."
+            )
+        active = normalize_ratio_name(tl_norm_ratio_name)
+        recorded = str(getattr(uncertainty_config, "pb_tl_norm_ratio_u_ratio_name", "") or "")
+        entered_for = normalize_ratio_name(recorded) if recorded else active
+        if active and entered_for != active:
+            raise ValueError(
+                f"The Tl standard uncertainty was entered for {entered_for}, but the active "
+                f"normalization ratio is {active}. Re-enter it for {active} on the Uncertainty tab."
             )
         return override
 
@@ -1183,7 +1188,7 @@ def _compute_normalization_reference_uncertainty(
             reference_inputs.tl_norm_ratio_name,
         )
     except ValueError as exc:
-        raise ValueError("Tl normalization reference uncertainty unavailable.") from exc
+        raise ValueError(f"Tl normalization reference uncertainty unavailable: {exc}") from exc
 
     if tl_std <= 0.0:
         return 0.0, 0.0

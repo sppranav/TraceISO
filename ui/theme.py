@@ -318,6 +318,176 @@ _FIGURE_PROFILE_GRIDS: dict[str, tuple[bool, bool]] = {
 }
 
 
+#: The one read-only table style (tables plan 2026-12-17): the look of the
+#: Results Summary Table, for every table drawn by ``ui/components/data_table``
+#: and for the Results, Inspector, blank and interference tables. Theme
+#: variables only, so light and dark both work. The table scrolls inside a box
+#: of limited height with its header row in view; headings wrap, values never
+#: do. Streamlit's own grid (the editable tables) is not touched.
+DATA_TABLE_CSS = """
+            .data-table-wrap {
+                overflow: auto;
+                max-height: 34rem;
+                margin: 0 0 0.5rem;
+                border: 1px solid var(--t-line);
+                border-radius: 8px;
+            }
+            .data-table thead {
+                position: sticky;
+                top: 0;
+                z-index: 6;
+            }
+            .data-table {
+                border-collapse: separate;
+                border-spacing: 0;
+                min-width: max-content;
+                width: 100%;
+                font-size: var(--t-size-body, 14px);
+                font-family: var(--t-sans);
+                font-variant-numeric: tabular-nums;
+                color: var(--t-ink);
+            }
+            .data-table th,
+            .data-table td {
+                padding: 0.45rem 0.7rem;
+                border: 0;
+                border-bottom: 1px solid var(--t-line);
+                background: var(--background-color, inherit);
+                color: inherit;
+            }
+            .data-table td {
+                white-space: nowrap;
+            }
+            .data-table td.num {
+                text-align: right;
+            }
+            .data-table td.wrap {
+                white-space: normal;
+                min-width: 16rem;
+            }
+            .data-table td.trunc {
+                max-width: 14rem;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .data-table th {
+                white-space: normal;
+                vertical-align: bottom;
+                text-align: left;
+                font-family: var(--t-sans) !important;
+                font-size: var(--t-size-control, 14px);
+                font-weight: 700;
+                letter-spacing: 0;
+                line-height: 1.25;
+                background: var(--t-bg-2, inherit);
+            }
+            .data-table th i,
+            .data-table th sub,
+            .data-table th sup {
+                font-family: inherit !important;
+            }
+            .data-table tbody th {
+                vertical-align: baseline;
+                font-size: inherit;
+                font-weight: 600;
+            }
+            .data-table tbody tr:nth-child(odd) > * {
+                background: var(--background-color, inherit);
+            }
+            .data-table tbody tr:nth-child(even) > * {
+                background: var(--t-bg-2, inherit);
+            }
+            .data-table caption {
+                caption-side: bottom;
+                padding: 0.4rem 0.7rem;
+                text-align: left;
+                color: var(--t-ink-3);
+                font-size: var(--t-size-supporting);
+            }
+            .summary-badge {
+                display: inline-block;
+                padding: 0.1rem 0.45rem;
+                border-radius: 999px;
+                font-family: var(--t-mono);
+                font-size: var(--t-size-supporting, 13px);
+                font-weight: 600;
+            }
+            .summary-std { background: var(--std-soft); color: var(--t-ink); border: 1px solid var(--std); }
+            .summary-smp { background: var(--smp-soft); color: var(--t-ink); border: 1px solid var(--smp); }
+            .summary-blk { background: var(--blk-soft); color: var(--t-ink); border: 1px solid var(--blk); }
+            .summary-qc { background: var(--qc-soft); color: var(--t-ink); border: 1px solid var(--qc); }
+"""
+
+
+# Dark theme only (emitted by ThemeManager._get_css when theme_name == "dark",
+# so the light CSS is unchanged). The app's dark theme is CSS over Streamlit's
+# light base (config.toml base = "light"); these Streamlit parts kept their
+# light colours and became unreadable on the dark background (owner browser
+# check 2026-12-17, measured in headless Chrome):
+# - radio option text: Streamlit 1.67 wraps each option label in a div, so the
+#   existing `radiogroup > label` rules match nothing (main section names,
+#   sidebar, Results and Lead Correction Method radios);
+# - heading text (sidebar "TraceISO", "Sample navigation");
+# - help icons (fixed near-black stroke) and Plotly toolbar icons (black);
+# - secondary form-submit and download buttons (white text on white, e.g. the
+#   disabled "Discard Pending Changes");
+# - the open expander header (light background) and slider min/max labels;
+# - the selected segmented option (blue on dark blue).
+_DARK_ONLY_CSS = """
+            [data-testid="stRadioOption"] p {
+                color: var(--t-ink) !important;
+            }
+            [data-testid="stRadioOption"]:has(input:disabled) p {
+                color: var(--t-ink-4) !important;
+            }
+            [data-testid="stHeading"] :is(h1, h2, h3, h4, h5, h6),
+            [data-testid="stHeading"] :is(h1, h2, h3, h4, h5, h6) span {
+                color: var(--t-ink) !important;
+            }
+            [data-testid="stTooltipHoverTarget"] > button:not([kind]) svg {
+                stroke: var(--t-ink-3) !important;
+            }
+            .js-plotly-plot .modebar-btn path {
+                fill: var(--t-ink-3) !important;
+            }
+            .js-plotly-plot .modebar-btn:hover path,
+            .js-plotly-plot .modebar-btn.active path {
+                fill: var(--t-ink) !important;
+            }
+            :is([data-testid="stFormSubmitButton"], [data-testid="stDownloadButton"])
+                button[kind^="secondary"] {
+                background: var(--t-bg) !important;
+                color: var(--t-ink) !important;
+                border-color: var(--t-line-2) !important;
+            }
+            :is([data-testid="stFormSubmitButton"], [data-testid="stDownloadButton"])
+                button[kind^="secondary"] * {
+                color: inherit !important;
+            }
+            button[kind^="secondary"]:disabled {
+                color: var(--t-ink-4) !important;
+            }
+            [data-testid="stExpander"] summary {
+                background: var(--t-bg) !important;
+            }
+            [data-testid="stExpander"] summary:hover {
+                background: var(--t-bg-2) !important;
+            }
+            [data-testid="stSliderTickBar"] p {
+                color: var(--t-ink-3) !important;
+            }
+            [data-testid="stButtonGroup"] button[aria-checked="true"] {
+                color: var(--t-accent) !important;
+            }
+            [data-testid="stButtonGroup"] button[aria-checked="true"] * {
+                color: inherit !important;
+            }
+            [data-testid="stFileUploaderDropzone"] {
+                background: var(--t-bg-2) !important;
+            }
+"""
+
+
 class ThemeManager:
     """Manages application-wide theming and plot styling."""
 
@@ -548,31 +718,14 @@ class ThemeManager:
         st.markdown(self._get_css(), unsafe_allow_html=True)
         # One-time sidebar localStorage cleanup: only on the very first
         # render of a session, clear any stale "collapsed" sidebar state so
-        # initial_sidebar_state="expanded" is respected.  Uses
-        # components.html() because st.markdown strips <script> tags.
+        # initial_sidebar_state="expanded" is respected. st.markdown strips
+        # <script> tags, so the script runs in an iframe: st.iframe embeds an
+        # HTML string with same-origin access, which window.parent needs.
         # Guarded by session_state so the iframe is NOT created on every
         # rerun (which would add overhead and prevent intentional collapse).
         if not st.session_state.get("_sidebar_ls_cleaned"):
             st.session_state["_sidebar_ls_cleaned"] = True
-            import streamlit.components.v1 as components
-            components.html(
-                """
-                <script>
-                (function() {
-                    try {
-                        var storage = window.parent.localStorage;
-                        var keys = Object.keys(storage);
-                        for (var i = 0; i < keys.length; i++) {
-                            if (keys[i].indexOf('sidebar') !== -1 || keys[i].indexOf('Sidebar') !== -1) {
-                                storage.removeItem(keys[i]);
-                            }
-                        }
-                    } catch(e) {}
-                })();
-                </script>
-                """,
-                height=0,
-            )
+            _run_sidebar_storage_cleanup()
 
     def _get_css(self) -> str:
         """Get CSS for compact, professional styling."""
@@ -677,6 +830,14 @@ class ThemeManager:
                 font-size: var(--t-size-supporting) !important;
                 line-height: 1.45 !important;
             }}
+            /* Streamlit pulls the element after a caption up by 1rem, to
+             * cancel a 1rem paragraph margin. This theme leaves paragraphs
+             * 0.2rem (.stApp p below), so the next element overlapped the
+             * caption text by about 7 px (visible on a bordered button).
+             * Cancel only the 0.2rem. The sidebar keeps its own rule. */
+            [data-testid="stCaptionContainer"] {{
+                margin-bottom: -0.2rem !important;
+            }}
 
             [data-testid="stWidgetLabel"],
             [data-testid="stWidgetLabel"] p,
@@ -704,6 +865,24 @@ class ThemeManager:
             [data-testid="stTooltipContent"] {{
                 background: var(--tooltip-bg) !important;
                 border: 1px solid var(--tooltip-border) !important;
+            }}
+
+            /* Pop-overs (st.popover): the button and the opened panel keep
+             * Streamlit's light-theme white after an in-app switch to dark,
+             * so their themed text was white on white (contributor grid
+             * browser check G12; also Drift "Display options" and Results
+             * "Configure columns"). In light these equal Streamlit's own
+             * colours (config.toml backgroundColor and textColor). */
+            [data-testid="stPopoverButton"],
+            [data-testid="stPopoverBody"] {{
+                background: var(--t-bg) !important;
+                color: var(--t-ink) !important;
+            }}
+            [data-testid="stPopoverButton"] * {{
+                color: inherit !important;
+            }}
+            [data-testid="stPopoverButton"]:disabled {{
+                color: var(--t-ink-4) !important;
             }}
 
             /* App chrome */
@@ -925,6 +1104,84 @@ class ThemeManager:
             .stCodeBlock pre *,
             .stCodeBlock code * {{
                 color: var(--t-ink) !important;
+            }}
+            /* Uncertainty Budgets, Equations & Coverage transcript only (the
+             * uc_equations container): body size instead of the section size
+             * above, and no ligatures, so "==", "!=", "->" and "<=" show as
+             * typed. Other code blocks keep the rule above. */
+            .st-key-uc_equations :is([data-testid="stCode"], .stCode,
+                [data-testid="stCodeBlock"], .stCodeBlock) :is(pre, code) {{
+                font-size: var(--t-size-body) !important;
+                line-height: 1.5 !important;
+                font-variant-ligatures: none !important;
+            }}
+            /* Uncertainty Budgets → Configure, Budget contributors grid (the
+             * uc_contributor_grid container). A linked value field stays
+             * editable while its contributor is unticked, because a positive
+             * entry ticks it (owner decision 2026-12-17); it is greyed like the
+             * disabled fields, except while it is being edited. */
+            .st-key-uc_contributor_grid [class*="st-key-uc_cgrid_row_"]:has(
+                [class*="st-key-uc_cgrid_tick_"] input[type="checkbox"]:not(:checked))
+                [class*="st-key-uc_cgrid_linked_"]:not(:focus-within) {{
+                opacity: 0.5;
+            }}
+            /* The Basis column and the group headings (Type A / Type B
+             * evaluation) are read, not helper text: body ink instead of the
+             * lighter caption ink (owner request 2026-12-17). Streamlit also
+             * fades every caption to opacity 0.6, which turned the ink grey
+             * (browser check G13), so that is lifted here too. */
+            .st-key-uc_contributor_grid :is([class*="st-key-uc_cgrid_basis_"],
+                [class*="st-key-uc_cgrid_group_"])
+                :is([data-testid="stCaptionContainer"],
+                    [data-testid="stCaptionContainer"] p,
+                    [data-testid="stCaptionContainer"] span) {{
+                color: var(--t-ink) !important;
+                opacity: 1 !important;
+            }}
+            /* Grid radios (SE / SD): the option text keeps the light-theme
+             * colour after an in-app switch to dark (browser check G12).
+             * Streamlit 1.67 wraps each option label in a div, so the label
+             * is matched by its test id, not as a child of the radiogroup.
+             * A disabled radio (contributor unticked) stays visibly dimmer. */
+            .st-key-uc_contributor_grid [data-testid="stRadioOption"] p {{
+                color: var(--t-ink) !important;
+            }}
+            .st-key-uc_contributor_grid [data-testid="stRadioOption"]:has(input:disabled) p {{
+                color: var(--t-ink-4) !important;
+            }}
+            /* A value with its settings button (QC bias, between-digestion SD,
+             * Pb-Tl Tl u) sits side by side while the Value cell is wide
+             * enough, and wraps to two lines when it is not (browser check
+             * G11: at about 940 px with the sidebar open the button showed
+             * "C…" and the number field lost its steppers). The number keeps
+             * at least 13rem before the button may sit beside it, so its
+             * 10-decimal value is never cut (browser check R3a: side by side
+             * at about 1321 px only about 8 decimals showed); in a narrower
+             * cell it takes the whole cell. */
+            .st-key-uc_contributor_grid [class*="st-key-uc_cgrid_linked_"]
+                [data-testid="stHorizontalBlock"] {{
+                flex-wrap: wrap !important;
+                row-gap: 0.4rem !important;
+            }}
+            .st-key-uc_contributor_grid [class*="st-key-uc_cgrid_linked_"]
+                [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {{
+                flex: 1.7 1 13rem !important;
+                min-width: min(13rem, 100%) !important;
+                width: auto !important;
+            }}
+            .st-key-uc_contributor_grid [class*="st-key-uc_cgrid_linked_"]
+                [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:nth-child(2) {{
+                flex: 1 1 7rem !important;
+                min-width: 7rem !important;
+                width: auto !important;
+            }}
+            /* Below 640 px Streamlit stacks the three columns; a rule under
+             * each row keeps a stacked contributor together. */
+            @media (max-width: 640px) {{
+                .st-key-uc_contributor_grid [class*="st-key-uc_cgrid_row_"] {{
+                    border-bottom: 1px solid var(--t-line);
+                    padding-bottom: 0.5rem;
+                }}
             }}
             [data-testid="stCode"] pre,
             .stCode pre,
@@ -1433,47 +1690,25 @@ class ThemeManager:
                 font-weight: 700 !important;
             }}
 
-            /* Phase 4: one aligned Inspector statistics table. */
-            .ws-stats-table-wrap {{ overflow-x: auto; margin: 0 0 0.5rem; }}
+            /* The Inspector statistics table uses larger text, centered
+               values and no height limit. */
+            .ws-stats-table-wrap {{ max-height: none; }}
             .ws-stats-table {{
-                width: 100%;
-                border-collapse: collapse;
-                font-family: var(--t-sans);
                 font-size: {PLOTLY_BASE_FONT_SIZE + 3}px;
-                color: var(--t-ink);
-                background: transparent;
             }}
             .ws-stats-table th,
             .ws-stats-table td {{
-                padding: 5px 12px;
                 font-family: var(--t-sans) !important;
                 font-size: {PLOTLY_BASE_FONT_SIZE + 3}px !important;
-                border: 0;
-                border-bottom: 1px solid var(--t-line);
-                background: transparent;
-                text-align: left;
                 vertical-align: baseline;
             }}
-            .ws-stats-table thead th {{
-                color: var(--t-ink-2);
-                font-weight: 600;
-                border-bottom-color: var(--t-line-2);
+            .data-table.ws-stats-table td.num {{
+                text-align: center;
             }}
             .ws-stats-table tbody th {{
                 color: var(--t-ink-3);
                 font-weight: 500;
                 white-space: nowrap;
-            }}
-            .ws-stats-table td {{
-                font-variant-numeric: tabular-nums;
-                white-space: nowrap;
-            }}
-            .ws-stats-table caption {{
-                caption-side: bottom;
-                padding-top: 6px;
-                text-align: left;
-                color: var(--t-ink-3);
-                font-size: var(--t-size-supporting);
             }}
 
             /* Phase 4: deliberate stacking. Container queries measure the
@@ -1505,15 +1740,44 @@ class ThemeManager:
             }}
             /* Plots need more room than forms: stack them earlier. */
             @container traceiso-workspace (max-width: 1000px) {{
-                .st-key-inspector_plots > [data-testid="stHorizontalBlock"],
-                .st-key-inspector_plots > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] {{
+                :is(.st-key-inspector_plots, .st-key-inspector_delta_plot) > [data-testid="stHorizontalBlock"],
+                :is(.st-key-inspector_plots, .st-key-inspector_delta_plot) > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] {{
                     flex-wrap: wrap !important;
                 }}
-                .st-key-inspector_plots > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
-                .st-key-inspector_plots > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
+                :is(.st-key-inspector_plots, .st-key-inspector_delta_plot) > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+                :is(.st-key-inspector_plots, .st-key-inspector_delta_plot) > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
                     flex: 1 1 100% !important;
                     width: 100% !important;
                     min-width: 100% !important;
+                }}
+            }}
+
+            /* Sample Inspector header (run name, counts, arrows) stays at the
+               top of the page while the plots and statistics scroll, so the
+               next run is one click away. Opaque theme background so content
+               does not show through. z-index: above Plotly's mode bar (1001),
+               below Streamlit's full-screen chart (1000050), mobile sidebar
+               (999995) and popups. Off where Streamlit stacks columns (narrow
+               windows) or the window is short: the bar would fill the view.
+               Streamlit 1.67 wraps the keyed block in a stLayoutWrapper as
+               tall as the header; a sticky element only moves inside its
+               parent, so the wrapper (child of the page column) is pinned.
+               The keyed block itself is pinned too, for builds without it. */
+            .st-key-inspector_sticky_header,
+            [data-testid="stLayoutWrapper"]:has(> .st-key-inspector_sticky_header) {{
+                position: sticky;
+                top: 0;
+                z-index: 1010;
+                background: var(--t-bg);
+            }}
+            .st-key-inspector_sticky_header {{
+                padding: 0.35rem 0;
+                border-bottom: 1px solid var(--t-line);
+            }}
+            @media (max-width: 640px), (max-height: 560px) {{
+                .st-key-inspector_sticky_header,
+                [data-testid="stLayoutWrapper"]:has(> .st-key-inspector_sticky_header) {{
+                    position: static;
                 }}
             }}
 
@@ -1591,8 +1855,10 @@ class ThemeManager:
             .pl-stat .s {{ font-family: var(--t-sans); font-size: var(--t-size-supporting); color: var(--t-ink-3); }}
             .pl-hr {{ border: none; border-top: 1px solid var(--t-line); margin: 12px 0; }}
 
+            /* Shared read-only table style (DATA_TABLE_CSS). */
+{DATA_TABLE_CSS}
             /* Sample-type and flag badges */
-            .badge-std, .badge-smp, .badge-blk, .badge-exc,
+            .badge-std, .badge-smp, .badge-blk, .badge-qc, .badge-exc,
             .pl-flag-ok, .pl-flag-elev, .pl-flag-high,
             .pl-flag-interf, .pl-flag-unav {{
                 display: inline-block;
@@ -1607,12 +1873,14 @@ class ThemeManager:
             .badge-std {{ background: var(--std-soft); color: var(--t-ink); border: 1px solid var(--std); }}
             .badge-smp {{ background: var(--smp-soft); color: var(--t-ink); border: 1px solid var(--smp); }}
             .badge-blk {{ background: var(--blk-soft); color: var(--t-ink); border: 1px solid var(--blk); }}
+            .badge-qc {{ background: var(--qc-soft); color: var(--t-ink); border: 1px solid var(--qc); }}
             .badge-exc {{ background: var(--flag-elev-bg); color: var(--flag-elev-fg); }}
             .pl-flag-ok {{ background: var(--flag-ok-bg); color: var(--flag-ok-fg); }}
             .pl-flag-elev {{ background: var(--flag-elev-bg); color: var(--flag-elev-fg); }}
             .pl-flag-high {{ background: var(--flag-high-bg); color: var(--flag-high-fg); }}
             .pl-flag-interf {{ background: var(--flag-interf-bg); color: var(--flag-interf-fg); }}
             .pl-flag-unav {{ background: var(--flag-unav-bg); color: var(--flag-unav-fg); }}
+{_DARK_ONLY_CSS if is_dark else ""}
         </style>
         """
 
@@ -1689,3 +1957,36 @@ def get_theme(theme_name: str | None = None) -> ThemeManager:
     if _theme_manager is None or _theme_manager.theme_name != theme_name:
         _theme_manager = ThemeManager(theme_name)
     return _theme_manager
+
+
+_SIDEBAR_STORAGE_CLEANUP_HTML = """
+<script>
+(function() {
+    try {
+        var storage = window.parent.localStorage;
+        var keys = Object.keys(storage);
+        for (var i = 0; i < keys.length; i++) {
+            if (keys[i].indexOf('sidebar') !== -1 || keys[i].indexOf('Sidebar') !== -1) {
+                storage.removeItem(keys[i]);
+            }
+        }
+    } catch(e) {}
+})();
+</script>
+"""
+
+
+def _run_sidebar_storage_cleanup() -> None:
+    """Run the sidebar localStorage cleanup script in a minimal iframe.
+
+    ``st.iframe`` replaces ``st.components.v1.html``, which Streamlit
+    deprecates. It rejects a zero height, so the frame is 1 px. Streamlit
+    releases without ``st.iframe`` (the declared minimum is 1.52.1) keep the
+    previous call.
+    """
+    if hasattr(st, "iframe"):
+        st.iframe(_SIDEBAR_STORAGE_CLEANUP_HTML, height=1, tab_index=-1)
+        return
+    import streamlit.components.v1 as components
+
+    components.html(_SIDEBAR_STORAGE_CLEANUP_HTML, height=0)

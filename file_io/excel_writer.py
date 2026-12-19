@@ -96,6 +96,8 @@ EXCEL_LAYOUTS = (
     EXCEL_LAYOUT_PB_REPORT,
 )
 REPORTED_RESULTS_SHEET = "Reported Results"
+#: Reported Results: the one unit column applies to Reported value, U and u_c.
+REPORTED_RESULTS_UNIT_HEADER = "Unit (value, U, u_c)"
 
 #: Contributor Profiles scope (U55). A routine report lists the profiles the
 #: exported observations actually resolve to; the complete library is an audit
@@ -136,8 +138,22 @@ def export_to_excel(
     element_config: Optional[object] = None,
     pb_report_options: Optional[object] = None,
     calibration_freshness: Optional[Mapping[str, object]] = None,
+    validation_result: Optional[ProcessingResult] = None,
+    reference_material: Optional[str] = None,
 ) -> BytesIO:
-    """Export a :class:`ProcessingResult` to an Excel workbook in memory."""
+    """Export a :class:`ProcessingResult` to an Excel workbook in memory.
+
+    ``reference_material`` names the session's reference material for the
+    generic cover's certified values, and for the SSB, Sr and Pb–Tl report
+    covers. It is separate from
+    ``processing_config`` because the settings section is optional and the
+    cover must name the same material either way; without it the cover falls
+    back to ``processing_config.reference_material``, then the element default.
+
+    ``validation_result`` is forwarded to the Sr report only: the full
+    processed result its processing checks read when ``result`` holds only the
+    selected ratios.
+    """
     if layout not in EXCEL_LAYOUTS:
         raise ValueError(f"Unknown Excel layout {layout!r}; expected one of {EXCEL_LAYOUTS}")
     if contributor_profile_scope not in PROFILE_SCOPES:
@@ -156,6 +172,7 @@ def export_to_excel(
             element_config=element_config, calibration_freshness=calibration_freshness,
             provenance=provenance,
             include_metadata_sheets=include_metadata_sheets,
+            reference_material=reference_material,
         )
     if layout == EXCEL_LAYOUT_SR_REPORT:
         from file_io.sr_excel_writer import resolve_sr_options, export_sr_report
@@ -169,6 +186,8 @@ def export_to_excel(
             element_config=element_config,
             provenance=provenance,
             include_metadata_sheets=include_metadata_sheets,
+            validation_result=validation_result,
+            reference_material=reference_material,
         )
     if layout == EXCEL_LAYOUT_SSB_REPORT:
         from file_io.ssb_excel_writer import SSBReportOptions, export_ssb_report
@@ -190,6 +209,7 @@ def export_to_excel(
             loaded_filename=loaded_filename,
             provenance=provenance,
             include_metadata_sheets=include_metadata_sheets,
+            reference_material=reference_material,
         )
     wb = Workbook()
     wb._traceiso_include_metadata_sheets = include_metadata_sheets
@@ -206,6 +226,7 @@ def export_to_excel(
             include_uncertainty=include_uncertainty,
             layout=layout,
             profile_scope=contributor_profile_scope if emits_profiles else None,
+            reference_material=reference_material,
         )
         has_sheet = True
     else:
@@ -697,6 +718,7 @@ def _create_cover_summary_sheet(
     include_uncertainty: bool = True,
     layout: str = EXCEL_LAYOUT_DIAGNOSTIC,
     profile_scope: Optional[str] = None,
+    reference_material: Optional[str] = None,
 ) -> None:
     """Sheet 1 — Summary.
 
@@ -704,6 +726,8 @@ def _create_cover_summary_sheet(
     header directly (U53); counts, reference material and detailed settings
     come after them.
     """
+    if not reference_material:
+        reference_material = getattr(config, "reference_material", None) if config else None
     ws = wb.active
     ws.title = "Summary"
     ws.column_dimensions["A"].width = 32
@@ -721,7 +745,7 @@ def _create_cover_summary_sheet(
     _kv(ws, row, "Workbook Layout", layout); row += 1
     row += 1
 
-    crm_rows, crm_warnings = _get_crm_info(config, result.element_symbol or "")
+    crm_rows, crm_warnings = _get_crm_info(reference_material, result.element_symbol or "")
     row = _write_warnings_and_limitations(
         ws, row, result, crm_warnings, include_uncertainty=include_uncertainty
     )
@@ -843,6 +867,11 @@ def _write_uncertainty_provenance(
     coverage_k = getattr(uncertainty_config, "coverage_k", None) if uncertainty_config else None
     if coverage_k is not None:
         _kv(ws, row, "  Fixed k (if applicable)", coverage_k); row += 1
+    # The contributors as the written budgets record them.
+    from file_io.run_information import contributor_cover_rows, contributor_summary
+
+    for label, value in contributor_cover_rows(contributor_summary(result)):
+        _kv(ws, row, f"  {label}", value); row += 1
     if profile_scope is not None:
         scope_text = (
             "Profiles used by the exported observations"
@@ -972,11 +1001,16 @@ def _create_results_final_sheet(
 
     # Data rows (start at row 2)
     for r_row, sample in enumerate(result.samples, 2):
+        # One selection per ratio feeds both Total cycles and Accepted cycles,
+        # so the two counts describe the same exported series.
+        report_layers = {
+            rname: select_summary_export_layer(sample, rname) for rname in ratio_names
+        }
         col = 1
         ws.cell(row=r_row, column=col, value=literal_excel_text(sample.name));         col += 1
         ws.cell(row=r_row, column=col, value=literal_excel_text(sample.sample_type));  col += 1
         ws.cell(row=r_row, column=col, value=sample.run_number);   col += 1
-        ws.cell(row=r_row, column=col, value=sample.n_cycles);     col += 1
+        ws.cell(row=r_row, column=col, value=_exported_total_cycles(report_layers.values()));  col += 1
 
         alt = r_row % 2 == 0
         for c in range(1, 5):
@@ -984,7 +1018,7 @@ def _create_results_final_sheet(
 
         if metric_count_by_ratio > 0:
             for rname in ratio_names:
-                selected_report_layer = select_summary_export_layer(sample, rname)
+                selected_report_layer = report_layers[rname]
                 row_data: List[object] = [
                     selected_report_layer.data.n_valid
                     if selected_report_layer is not None
@@ -1127,6 +1161,21 @@ def _create_results_final_sheet(
     _apply_print_settings(ws, landscape=True, title_cols="A:C")
 
 
+def _exported_total_cycles(layers) -> Optional[int]:
+    """Total cycles of a Results row: the cycles recorded in its exported ratio series.
+
+    ``layers`` are the selected report layers whose valid cycles fill the
+    row's Accepted cycles columns, so total and accepted count the same
+    series. Ratio series of one observation normally have one length, which
+    is the total; the cell is empty when the row exports no ratio series, or
+    when its series differ in length and no single total applies.
+    ``Sample.n_cycles``, which counts the first intensity channel (0 for a
+    ratio-only run), is not used here.
+    """
+    totals = {int(layer.data.n_total) for layer in layers if layer is not None}
+    return totals.pop() if len(totals) == 1 else None
+
+
 def _output_label(output_mode: Optional[str]) -> Optional[str]:
     if not output_mode:
         return None
@@ -1172,14 +1221,16 @@ _REPORTED_RESULTS_COLUMNS: List[Tuple[str, str, int]] = [
     ("Ratio", "text", 13),
     ("Output mode", "text", 14),
     ("Reported value", "value", 15),
-    ("Unit", "text", 7),
+    # The unit of Reported value, U and u_c; Relative U carries its own unit,
+    # and the reference is a ratio on every row, delta rows included.
+    (REPORTED_RESULTS_UNIT_HEADER, "text", 11),
     ("U", "reported_uncertainty", 12),
     ("Coverage k", "k", 9),
     ("u_c", "reported_uncertainty", 12),
     ("Relative U (‰)", "reported_uncertainty", 12),
     ("Accepted cycles", "count", 10),
     ("Source layer", "text", 22),
-    ("Reference value", "value", 15),
+    ("Reference ratio", "value", 15),
     ("Budget State", "text", 30),
     ("Dominant contributor", "wrap", 28),
     ("Budget Note", "wrap", 50),
@@ -1511,14 +1562,25 @@ def _wide_contributor_columns(rows) -> List[str]:
     return ordered
 
 
+#: Unit line of every contributor heading in Budget_Detail: the cells are
+#: relative standard uncertainties in permil, beside ratio-unit columns.
+_WIDE_CONTRIBUTOR_UNIT = "relative u (‰)"
+
+
 def _wide_contributor_header(name: str, rows) -> str:
     if name in _WIDE_CONTRIBUTOR_HEADERS:
-        return _WIDE_CONTRIBUTOR_HEADERS[name]
-    for _sample, budget in rows:
-        for contributor in budget.contributors or []:
-            if contributor.name == name and contributor.display_name:
-                return literal_excel_text(contributor.display_name)
-    return literal_excel_text(format_contributor_name(name))
+        label = _WIDE_CONTRIBUTOR_HEADERS[name]
+    else:
+        label = next(
+            (
+                literal_excel_text(contributor.display_name)
+                for _sample, budget in rows
+                for contributor in budget.contributors or []
+                if contributor.name == name and contributor.display_name
+            ),
+            literal_excel_text(format_contributor_name(name)),
+        )
+    return f"{label}\n{_WIDE_CONTRIBUTOR_UNIT}"
 
 
 def _finite_positive(value: object) -> Optional[float]:
@@ -1702,7 +1764,8 @@ def _create_uncertainty_budget_wide_sheet(
         for column_index, (_key, header, _number_format) in enumerate(columns, 1):
             cell = ws.cell(row=row_number, column=column_index, value=header)
             _apply_header_style(cell)
-        ws.row_dimensions[row_number].height = 50
+        # Contributor headings carry a unit line, so three lines fit.
+        ws.row_dimensions[row_number].height = 66
         if first_header_row is None:
             first_header_row = row_number
         row_number += 1
@@ -1778,7 +1841,8 @@ def _create_applicability_sheet(
         # An unassigned sample still runs under the profile the engines resolve,
         # so a blank Profile cell misstated what the budget used.
         profile = uc.get("profile") or SampleContributorApplicability.from_sample(sample).profile
-        source = uc.get("source") or ("user_assigned" if uc else "default")
+        # A note or overrides alone do not assign a profile.
+        source = uc.get("source") or ("user_assigned" if uc.get("profile") else "default")
         overrides = uc.get("overrides", {})
         custom_enabled = uc.get("custom_enabled", [])
         values = uc.get("values", {})
@@ -2477,8 +2541,23 @@ def _get_delta_stats(sample: Sample, rname: str) -> Optional[Dict]:
 _INVALID_SHEET_CHARS = set("[]:*?/\\")
 
 
+def _sheet_title_keys(title: str) -> set:
+    """Comparison keys for a sheet title. Excel treats titles that differ only
+    in case as the same sheet, and openpyxl renames such a duplicate by
+    appending a digit, so titles are compared without regard to case."""
+    return {title.lower(), title.casefold()}
+
+
 def _build_unique_sheet_name(wb: Workbook, base_name: str, *, fallback: str) -> str:
-    """Return a workbook-unique sheet name (<=31 chars, invalid chars replaced)."""
+    """Return a workbook-unique sheet name (<=31 chars, invalid chars replaced).
+
+    Titles are compared without regard to case. A collision adds "_1", "_2",
+    … and shortens the stem so the whole title, suffix included, still fits
+    in 31 characters.
+    """
+    used = set()
+    for name in wb.sheetnames:
+        used |= _sheet_title_keys(name)
     cleaned = "".join("_" if ch in _INVALID_SHEET_CHARS else ch for ch in (base_name or ""))
     cleaned = cleaned.strip().strip("'")
     if not cleaned or cleaned.lower() == "history":
@@ -2488,7 +2567,7 @@ def _build_unique_sheet_name(wb: Workbook, base_name: str, *, fallback: str) -> 
     if not cleaned:
         cleaned = fallback[:31]
 
-    if cleaned not in wb.sheetnames and cleaned.lower() != "history":
+    if not (_sheet_title_keys(cleaned) & used) and cleaned.lower() != "history":
         return cleaned
 
     idx = 1
@@ -2496,7 +2575,7 @@ def _build_unique_sheet_name(wb: Workbook, base_name: str, *, fallback: str) -> 
         suffix = f"_{idx}"
         keep = max(1, 31 - len(suffix))
         candidate = f"{cleaned[:keep].strip(chr(39))}{suffix}"
-        if candidate not in wb.sheetnames and candidate.lower() != "history":
+        if not (_sheet_title_keys(candidate) & used) and candidate.lower() != "history":
             return candidate
         idx += 1
 
@@ -2593,17 +2672,16 @@ def _has_wide_budget_content(result: ProcessingResult) -> bool:
 
 
 def _get_crm_info(
-    config: Optional[object],
+    reference_material: Optional[str],
     element_symbol: str,
 ) -> Tuple[List[Tuple[str, str, float, float]], List[str]]:
-    """Return (crm_rows, warnings)."""
+    """Return (crm_rows, warnings) for the named material, or the element default when unnamed."""
     try:
         from config.reference_materials import (
             get_all_certified_ratios,
             standard_uncertainty_from_values,
         )
-        rm_name: Optional[str] = getattr(config, "reference_material", None) if config else None
-        ratios = get_all_certified_ratios(element_symbol, crm_name=rm_name)
+        ratios = get_all_certified_ratios(element_symbol, crm_name=reference_material or None)
         rows = []
         warnings = []
         for ratio_name, crm in ratios.items():

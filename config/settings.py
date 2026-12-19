@@ -503,6 +503,9 @@ class UncertaintyConfig:
     pb_tl_norm_ratio_u_abs: float = 0.0       # absolute standard u of the selected Tl normalization ratio
     pb_tl_norm_ratio_u_justification: str = ""
     pb_tl_norm_ratio_u_source: str = ""
+    # Tl pair the absolute value above was entered for. Empty: a record from
+    # before this field existed, read as the active pair of the same record.
+    pb_tl_norm_ratio_u_ratio_name: str = ""
     sr_blank_3var: bool = True                # include m/z 88 in Sr blank covariance
     sr_qc_bias_abs: float = 0.0               # optional user-supplied QC uncertainty numerator in absolute ratio units
     sr_qc_cert_value: float = 0.0             # optional certified ratio of the QC material (Δ_QC denominator)
@@ -891,18 +894,6 @@ def is_russell_law_normalization_engine(engine: str) -> bool:
     return engine in _RUSSELL_LAW_NORMALIZATION_ENGINES
 
 
-def _clear_ssb_delta_contributor_overrides(
-    contributor_enabled: Dict[str, bool],
-) -> Dict[str, bool]:
-    """Drop stored Engine B contributor states so mode defaults can re-apply."""
-    canonical = canonical_contributor_mapping(contributor_enabled)
-    return {
-        name: enabled
-        for name, enabled in canonical.items()
-        if name not in SSB_DELTA_BUILTIN_CONTRIBUTORS
-    }
-
-
 # Lab-default kappa presets
 
 _LAB_KAPPA_RAW = {
@@ -971,14 +962,20 @@ KAPPA_SUPPORTED_ELEMENTS = list(_LAB_KAPPA_RAW.keys())
 def sync_uncertainty_with_processing(
     u_config: "UncertaintyConfig",
     processing_config: "ProcessingConfig",
-    *,
-    preserve_contributor_selections: bool = False,
 ) -> "UncertaintyConfig":
     """Return *u_config* with SSB/delta state and output_mode synced from *processing_config*.
 
-    Called by runtime.compute_runtime_budget, the Uncertainty tab orchestrator,
-    and config_controls so all three paths stay in sync without duplicating logic.
-    Returns *u_config* unchanged when nothing needs syncing.
+    Only ``ssb_mode``, ``enable_ssb``, ``enable_delta`` and an invalid
+    ``output_mode`` change. ``contributor_enabled`` is never touched: it holds
+    the analyst's deliberate selections, which survive every SSB/delta change
+    (X1 fix, 2026-12-15); contributors without an entry follow the current
+    mode's defaults through ``is_contributor_enabled``. This function never
+    sets delta output: delta becomes invalid (and falls back to absolute)
+    when delta is off, but a valid absolute output stays absolute. Only the
+    UI, on the analyst switching delta on, starts delta output
+    (``ui/uncertainty_sync.py``).
+
+    Returns *u_config* itself when nothing needs syncing.
     """
     needs_sync = (
         u_config.ssb_mode != processing_config.ssb_mode
@@ -992,23 +989,11 @@ def sync_uncertainty_with_processing(
     if not (needs_sync or output_mode_invalid):
         return u_config
 
-    contributor_enabled = getattr(u_config, "contributor_enabled", {})
-    if (
-        not preserve_contributor_selections
-        and u_config.engine == "ssb_delta"
-        and (
-            u_config.enable_ssb != processing_config.enable_ssb
-            or u_config.enable_delta != processing_config.enable_delta
-        )
-    ):
-        contributor_enabled = _clear_ssb_delta_contributor_overrides(contributor_enabled)
-
     return replace(
         u_config,
         ssb_mode=processing_config.ssb_mode,
         enable_ssb=processing_config.enable_ssb,
         enable_delta=processing_config.enable_delta,
-        contributor_enabled=contributor_enabled,
         output_mode=(
             "absolute_ratio" if output_mode_invalid else u_config.output_mode
         ),

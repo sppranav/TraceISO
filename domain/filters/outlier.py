@@ -458,7 +458,14 @@ def get_filtered_values(
     filter_method: str = "None",
     filter_threshold: float = DEFAULT_OUTLIER_THRESHOLD_SD,
 ) -> np.ndarray:
-    """Get valid values with optional cycle range and re-filtering."""
+    """Valid values inside the active cycle window.
+
+    A narrowed window only restricts the processed mask: the outlier filter
+    ran once, at Execute Data Reduction, and is not applied again to the
+    window's cycles (owner decision 2, necessity review N3-1). A changed filter
+    setting takes effect at the next Execute. ``filter_method`` and
+    ``filter_threshold`` are accepted for call compatibility and not used.
+    """
     if mask is None:
         mask = np.ones(len(values), dtype=bool)
 
@@ -483,13 +490,7 @@ def get_filtered_values(
 
     # Keep only currently valid (mask=True) and finite values
     finite_mask = np.isfinite(subset)
-    finite_vals = subset[np.asarray(subset_mask, dtype=bool) & finite_mask]
-
-    if len(finite_vals) < 3 or filter_method == "None":
-        return finite_vals
-
-    result = apply_filter(finite_vals, filter_method, filter_threshold)
-    return finite_vals[result.mask]
+    return subset[np.asarray(subset_mask, dtype=bool) & finite_mask]
 
 
 def get_runtime_mask(
@@ -501,7 +502,12 @@ def get_runtime_mask(
     filter_method: str = "None",
     filter_threshold: float = DEFAULT_OUTLIER_THRESHOLD_SD,
 ) -> np.ndarray:
-    """Return the runtime-valid boolean mask for the active cycle window."""
+    """Return the runtime-valid boolean mask for the active cycle window.
+
+    The processed mask restricted to the window, with no second outlier pass
+    (see :func:`get_filtered_values`). ``filter_method`` and
+    ``filter_threshold`` are accepted for call compatibility and not used.
+    """
     runtime_mask = np.asarray(mask, dtype=bool).copy() if mask is not None else np.ones(len(values), dtype=bool)
 
     if not cycle_ranges:
@@ -524,18 +530,6 @@ def get_runtime_mask(
     # mask for display purposes should use the incoming mask directly.
     runtime_mask[:start_idx] = False
     runtime_mask[end_idx:] = False
-
-    subset = np.asarray(values, dtype=np.float64)[start_idx:end_idx]
-    subset_mask = runtime_mask[start_idx:end_idx].copy()
-
-    finite_visible_mask = subset_mask & np.isfinite(subset)
-    valid_indices = np.where(finite_visible_mask)[0]
-    if len(valid_indices) < 3 or filter_method == "None":
-        return runtime_mask
-
-    filtered = apply_filter(subset[valid_indices], filter_method, filter_threshold)
-    subset_mask[valid_indices] = filtered.mask
-    runtime_mask[start_idx:end_idx] = subset_mask
     return runtime_mask
 
 

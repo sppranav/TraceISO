@@ -22,11 +22,17 @@ from config.settings import (
 from config.global_uncertainty_values_loader import KAPPA_SPECS
 from domain.filters.outlier import resolve_cycle_range
 from domain.uncertainty.monte_carlo import FIXED_NON_NORMAL_CONTRIBUTOR_DISTRIBUTIONS
+from file_io.sanitize import format_isotope_label
+from ui.components.data_table import DataColumn, render_table
+from ui.components.table_utils import (
+    CONTRIBUTION_COLUMN, CONTRIBUTION_TOOLTIP, CONTRIBUTOR_DOF_COLUMN,
+    DOF_TOOLTIP, RELATIVE_CONTRIBUTION_COLUMN, VARIANCE_SHARE_COLUMN,
+)
 from ui.formatting import (
     format_mc_summary_rows,
     format_uncertainty,
 )
-from ui.config_plotly import get_plotly_config
+from ui.config_plotly import chart_export_name, get_plotly_config, session_export_stem
 from ui.theme import get_theme
 from ui.utils import format_delta_html, format_name, get_cycle_ranges, get_sample_state_key
 
@@ -122,6 +128,75 @@ def _delta_display_values(budget) -> tuple[Optional[float], float, float, float]
     return ref_value, scale, u_delta, expanded_delta
 
 
+#: Final line of the expanded-uncertainty block (UI/UX small defects D4). The
+#: upward rounding is a TraceISO reporting policy, not a GUM requirement.
+REPORTED_ROUNDING_NOTE = (
+    "rounded up to 2 significant figures under the TraceISO reporting policy; "
+    "calculations use unrounded values"
+)
+
+
+def _sig4(value: float) -> tuple[str, bool]:
+    """``(text, rounded)``: ``value`` with at least 4 significant figures.
+
+    Equation intermediates are shown this way, not with the reporting
+    round-up, so the substituted numbers multiply out (UI/UX small defects
+    D4). ``rounded`` tells the caller to write "≈" instead of "=".
+    """
+    value = float(value)
+    if not np.isfinite(value) or value == 0.0:
+        return (str(value) if not np.isfinite(value) else "0"), False
+    text = np.format_float_positional(
+        value, precision=4, unique=False, fractional=False, trim="k"
+    )
+    return text, float(text) != value
+
+
+def _sig10(value: float) -> tuple[str, bool]:
+    """``(text, rounded)`` for a ratio or scale shown with 10 significant figures.
+
+    ``rounded`` is true when the text is not the stored value, so the line
+    reads "≈" rather than claiming equality (review P2-04).
+    """
+    value = float(value)
+    text = f"{value:.10g}"
+    return text, bool(np.isfinite(value) and float(text) != value)
+
+
+def _k_text(k: float) -> tuple[str, bool]:
+    """``(text, rounded)`` for a coverage factor: two decimals when that is
+    its exact value (2 → "2.00", as Results print it), otherwise 4 significant
+    figures (2.0739 → "2.074"), so the k x u line still multiplies out
+    (review P2-04). Fixed and Welch-Satterthwaite k alike; owner decision
+    2026-12-17.
+    """
+    k = float(k)
+    two_decimals = f"{k:.2f}"
+    if np.isfinite(k) and float(two_decimals) == k:
+        return two_decimals, False
+    return _sig4(k)
+
+
+#: Title rule of a transcript block: a light line (U+2500). "=" * 40 rendered
+#: as a thick bar where the code font joins "==" into one ligature.
+_TITLE_RULE = "─" * 40
+
+#: Unit statement at the top of the RSS block. "‰" alone is easy to misread
+#: as "%" in the code font.
+_RELATIVE_UNIT_LINE = "Relative values in ‰ (per mil), on the sample ratio"
+
+
+def _sign(*parts: tuple[str, bool]) -> str:
+    """"≈" when any shown number is rounded, else "="."""
+    return "\u2248" if any(rounded for _text, rounded in parts) else "="
+
+
+def _approx_line(prefix: str, *parts: tuple[str, bool], template: str) -> str:
+    """One substituted equation line: "=" when every number is exact, else "≈"."""
+    sign = "\u2248" if any(rounded for _text, rounded in parts) else "="
+    return f"{prefix}{sign} " + template.format(*(text for text, _rounded in parts))
+
+
 def _build_rss_equation_lines(budget, *, is_absolute: bool = False) -> list[str]:
     """Build the independent-contributor RSS equation block."""
     active = [c for c in budget.contributors if c.is_active]
@@ -134,23 +209,30 @@ def _build_rss_equation_lines(budget, *, is_absolute: bool = False) -> list[str]
         return float(getattr(contributor, "value_rel_permil", 0.0) or 0.0)
 
     rss_terms = " + ".join(f"{_equation_contributor_symbol(c.name)}\u00b2" for c in active)
-    rss_values = " + ".join(f"{_sample_basis_rel_permil(c):.4f}\u00b2" for c in active)
-    rss_nums = " + ".join(f"{_sample_basis_rel_permil(c)**2:.6f}" for c in active)
+    term_values = [_sig4(_sample_basis_rel_permil(c)) for c in active]
+    term_squares = [_sig4(_sample_basis_rel_permil(c) ** 2) for c in active]
     u_c = budget.u_combined_rel_permil
-    uc_str = format_uncertainty(u_c, unit="\u2030")
+    uc_parts = _sig4(u_c)
 
     lines = [
         "RSS Combination (GUM \u00a75.1)",
-        "=" * 40,
-        f"u_c,rel = sqrt({rss_terms})",
-        f"    = sqrt({rss_values})",
-        f"    = sqrt({rss_nums})",
-        f"    = {uc_str}",
+        _TITLE_RULE,
+        _RELATIVE_UNIT_LINE,
+        f"u_c,rel = \u221a({rss_terms})",
+        _approx_line(
+            "    ", *term_values,
+            template="\u221a(" + " + ".join("{}\u00b2" for _ in term_values) + ")",
+        ),
+        _approx_line(
+            "    ", *term_squares,
+            template="\u221a(" + " + ".join("{}" for _ in term_squares) + ")",
+        ),
+        _approx_line("    ", uc_parts, template="{} \u2030"),
     ]
 
     is_delta = getattr(budget, "output_mode", "") == "delta" and not is_absolute
     if is_absolute:
-        uc_abs_str = format_uncertainty(budget.u_combined_abs)
+        uc_abs_parts = _sig4(budget.u_combined_abs)
         ref_value = _finite_positive_float(getattr(budget, "delta_reference_value", None))
         certified_ref = _finite_positive_float(getattr(budget, "certified_reference_value", None))
         absolute_scale = _finite_positive_float(getattr(budget, "absolute_scale_factor", None))
@@ -165,15 +247,18 @@ def _build_rss_equation_lines(budget, *, is_absolute: bool = False) -> list[str]
                 [
                     "",
                     "Absolute ratio anchoring",
-                    "R_abs = (R_basis_sample / R_delta_ref) x R_cert",
-                    (
-                        f"      = ({basis_ratio:.10g} / {ref_value:.10g}) "
-                        f"x {certified_ref:.10g}"
+                    "R_abs = (R_basis_sample / R_delta_ref) × R_cert",
+                    _approx_line(
+                        "      ", _sig10(basis_ratio), _sig10(ref_value), _sig10(certified_ref),
+                        template="({} / {}) × {}",
                     ),
-                    f"      = {report_ratio:.10g}",
-                    "u_abs = (u_c,rel / 1000) x R_abs",
-                    f"      = ({u_c:.6f} / 1000) x {report_ratio:.10g}",
-                    f"      = {uc_abs_str} (absolute ratio)",
+                    _approx_line("      ", _sig10(report_ratio), template="{}"),
+                    "u_abs = (u_c,rel / 1000) × R_abs",
+                    _approx_line(
+                        "      ", uc_parts, _sig10(report_ratio),
+                        template="({} / 1000) × {}",
+                    ),
+                    _approx_line("      ", uc_abs_parts, template="{} (absolute ratio)"),
                 ]
             )
         else:
@@ -182,31 +267,40 @@ def _build_rss_equation_lines(budget, *, is_absolute: bool = False) -> list[str]
                     "",
                     "Absolute ratio conversion",
                     "R_abs = R_report",
-                    f"      = {report_ratio:.10g}",
-                    "u_abs = (u_c,rel / 1000) x R_abs",
-                    f"      = ({u_c:.6f} / 1000) x {report_ratio:.10g}",
-                    f"      = {uc_abs_str} (absolute ratio)",
+                    _approx_line("      ", _sig10(report_ratio), template="{}"),
+                    "u_abs = (u_c,rel / 1000) × R_abs",
+                    _approx_line(
+                        "      ", uc_parts, _sig10(report_ratio),
+                        template="({} / 1000) × {}",
+                    ),
+                    _approx_line("      ", uc_abs_parts, template="{} (absolute ratio)"),
                 ]
             )
     elif is_delta:
         ref_value, scale, u_delta, _expanded_delta = _delta_display_values(budget)
-        uc_delta_str = format_uncertainty(u_delta, unit="\u2030")
         lines.extend(
             [
                 "",
                 "Delta uncertainty scaling",
-                "f_delta = R_basis_sample / R_delta_ref = delta/1000 + 1",
+                "f_\u03b4 = R_basis_sample / R_delta_ref = \u03b4/1000 + 1",
             ]
         )
         if ref_value is not None:
-            lines.append(f"        = {basis_ratio:.10g} / {ref_value:.10g} = {scale:.10g}")
+            basis_parts, ref_parts, scale_parts = _sig10(basis_ratio), _sig10(ref_value), _sig10(scale)
+            lines.append(
+                f"    {_sign(basis_parts, ref_parts)} {basis_parts[0]} / {ref_parts[0]} "
+                f"{_sign(basis_parts, ref_parts, scale_parts)} {scale_parts[0]}"
+            )
         else:
-            lines.append("        R_delta_ref unresolved; using f_delta = 1")
+            lines.append("    R_delta_ref unresolved; using f_\u03b4 = 1")
         lines.extend(
             [
-                "u(delta) = u_c,rel x f_delta",
-                f"         = {uc_str} x {scale:.10g}",
-                f"         = {uc_delta_str}",
+                "u(\u03b4) = u_c,rel \u00d7 f_\u03b4",
+                _approx_line(
+                    "     ", uc_parts, _sig10(scale),
+                    template="{} \u2030 \u00d7 {}",
+                ),
+                _approx_line("     ", _sig4(u_delta), template="{} \u2030"),
             ]
         )
 
@@ -226,81 +320,114 @@ def _render_equations(budget, *, is_absolute: bool = False) -> None:
         st.info("No active contributors.")
         return
 
-    st.code(
-        "\n".join(_build_rss_equation_lines(budget, is_absolute=is_absolute)),
-        language=None,
-    )
+    # The keyed container scopes the transcript's own code-block style
+    # (body size, no ligatures) in ui/theme.py; other code blocks keep theirs.
+    with st.container(key="uc_equations"):
+        st.code(
+            "\n".join(_build_rss_equation_lines(budget, is_absolute=is_absolute)),
+            language=None,
+        )
+        st.code("\n".join(_coverage_lines(budget, active)), language=None)
+        st.code("\n".join(_expanded_uncertainty_lines(budget, is_absolute=is_absolute)), language=None)
 
+
+def _coverage_lines(budget, active) -> list[str]:
+    """The coverage block for the recorded method: fixed k, Welch-Satterthwaite
+    (ν_eff and k read from the budget), or a historical, unknown method."""
     nu_eff = budget.effective_dof
-    k = budget.coverage_factor_k
+    k_text, k_rounded = _k_text(budget.coverage_factor_k)
+    k_sign = "\u2248" if k_rounded else "="
+
+    method = getattr(budget, 'coverage_method', 'unknown')
+    if method == 'fixed_k':
+        return ['Configured fixed coverage factor', f'k {k_sign} {k_text}',
+                'No coverage probability is established by this fixed factor.',
+                'Effective DoF is not calculated in fixed-k mode.']
+    if method != 'welch_satterthwaite':
+        return ['Historical coverage method: unknown', f'Recorded k {k_sign} {k_text}']
 
     ws_terms = []
     for c in active:
         dof = c.degrees_of_freedom
         dof_str = "∞" if dof == float("inf") else f"{dof:.0f}"
-        ws_terms.append(f"  {c.name}: u={c.value_rel_permil:.4f}, v={dof_str}")
+        ws_terms.append(f"  {c.name}: u={c.value_rel_permil:.4f}, \u03bd={dof_str}")
 
     nu_eff_str = f"{nu_eff:.1f}" if nu_eff != float("inf") else "∞"
     ws_lines = [
         "Welch-Satterthwaite Effective DoF (GUM \u00a7G.4)",
-        "=" * 40,
-        "v_eff = u_c^4 / sum(u_i^4 / v_i)",
+        _TITLE_RULE,
+        "\u03bd_eff = u_c\u2074 / \u03a3(u_i\u2074 / \u03bd_i)",
         "",
         "Contributors:",
     ] + ws_terms + [
         "",
-        f"v_eff = {nu_eff_str}",
-        f"k     = t(v_eff, 95%) = {k:.3f}",
+        f"\u03bd_eff = {nu_eff_str}",
+        f"k     = t(\u03bd_eff, 95%) {k_sign} {k_text}",
     ]
-    method = getattr(budget, 'coverage_method', 'unknown')
-    if method == 'fixed_k':
-        ws_lines = ['Configured fixed coverage factor', f'k = {k:.3f}',
-                    'No coverage probability is established by this fixed factor.',
-                    'Effective DoF is not calculated in fixed-k mode.']
-    elif method != 'welch_satterthwaite':
-        ws_lines = ['Historical coverage method: unknown', f'Recorded k = {k:.3f}']
-    elif nu_eff == float('inf'):
-        ws_lines[-1] = f'k = {k:.3f}: TraceISO infinite-DoF convention (approximately 95% under a normal model).'
-    st.code("\n".join(ws_lines), language=None)
+    if nu_eff == float('inf'):
+        ws_lines[-1] = (
+            f'k {k_sign} {k_text}: TraceISO infinite-DoF convention '
+            '(approximately 95% under a normal model).'
+        )
+    return ws_lines
 
+
+def _expanded_uncertainty_lines(budget, *, is_absolute: bool = False) -> list[str]:
+    """The expanded-uncertainty block: k × u with unrounded intermediates, then
+    the reported value under the TraceISO upward-rounding policy (D4).
+
+    Every number is read from the budget (the delta values are scaled as in
+    ``_delta_display_values``); nothing is recomputed from contributors.
+    """
+    k_parts = _k_text(budget.coverage_factor_k)
     u_c = budget.u_combined_rel_permil
     is_delta = getattr(budget, "output_mode", "") == "delta" and not is_absolute
-    uc_final = format_uncertainty(u_c, unit="\u2030")
+    permil_unit = "\u2030"
     final_lines = [
         "Expanded Uncertainty (GUM \u00a76.2)",
-        "=" * 40,
+        _TITLE_RULE,
     ]
     if is_absolute:
-        uexp_abs = format_uncertainty(budget.expanded_abs)
         final_lines.extend(
             [
-                "U_abs = k x u_abs",
-                f"      = {k:.3f} x {format_uncertainty(budget.u_combined_abs)}",
-                f"      = {uexp_abs} (absolute ratio, k = {k:.2f})",
+                "U_abs = k \u00d7 u_abs",
+                _approx_line("      ", k_parts, _sig4(budget.u_combined_abs), template="{} \u00d7 {}"),
+                _approx_line(
+                    "      ", _sig4(budget.expanded_abs),
+                    template=f"{{}} (absolute ratio, k = {k_parts[0]})",
+                ),
+                f"Reported: U = {format_uncertainty(budget.expanded_abs)} "
+                f"({REPORTED_ROUNDING_NOTE})",
             ]
         )
     elif is_delta:
         _ref_value, _scale, u_delta, expanded_delta = _delta_display_values(budget)
-        permil_unit = "\u2030"
         final_lines.extend(
             [
-                "U(delta) = k x u(delta)",
-                f"         = {k:.3f} x {format_uncertainty(u_delta, unit=permil_unit)}",
-                f"         = {format_uncertainty(expanded_delta, unit=permil_unit)} (k = {k:.2f})",
+                "U(\u03b4) = k \u00d7 u(\u03b4)",
+                _approx_line(
+                    "     ", k_parts, _sig4(u_delta), template="{} \u00d7 {} \u2030"
+                ),
+                _approx_line(
+                    "     ", _sig4(expanded_delta),
+                    template=f"{{}} \u2030 (k = {k_parts[0]})",
+                ),
+                f"Reported: U(\u03b4) = {format_uncertainty(expanded_delta, unit=permil_unit)} "
+                f"({REPORTED_ROUNDING_NOTE})",
             ]
         )
     else:
         u_exp = budget.expanded_rel_permil
-        uexp_final = format_uncertainty(u_exp, unit="\u2030")
         final_lines.extend(
             [
-                "U = k x u_c",
-                f"  = {k:.3f} x {uc_final}",
-                f"  = {uexp_final} (k = {k:.2f})",
+                "U = k \u00d7 u_c",
+                _approx_line("  ", k_parts, _sig4(u_c), template="{} \u00d7 {} \u2030"),
+                _approx_line("  ", _sig4(u_exp), template=f"{{}} \u2030 (k = {k_parts[0]})"),
+                f"Reported: U = {format_uncertainty(u_exp, unit=permil_unit)} "
+                f"({REPORTED_ROUNDING_NOTE})",
             ]
         )
-
-    st.code("\n".join(final_lines), language=None)
+    return final_lines
 
 
 # Monte Carlo cross-check panel
@@ -348,9 +475,7 @@ def _render_mc_cross_check(budget, sample, ratio_name: str, u_config, state) -> 
                 "Iterations",
                 min_value=1_000,
                 max_value=1_000_000,
-                value=_coerce_mc_iterations(
-                    getattr(u_config, "mc_iterations", DEFAULT_MC_ITERATIONS_STANDARD)
-                ),
+                value=_coerce_mc_iterations(u_config.resolve_mc_iterations()),
                 step=1_000,
                 key="mc_n_iter",
             )
@@ -363,10 +488,11 @@ def _render_mc_cross_check(budget, sample, ratio_name: str, u_config, state) -> 
         # in as u_config — avoids overwriting fields (e.g. segment_assignments)
         # that were changed after this render's u_config snapshot was taken.
         _current = state.uncertainty_config
-        if (
-            _current.mc_validation_mode != validation_mode
-            or _current.mc_iterations != int(n_iter)
-        ):
+        # Only an iteration count the analyst entered is saved: drawing the
+        # panel must not rewrite the configuration (X1, R2). The input opens
+        # on the configuration's effective count, so an untouched input
+        # matches it.
+        if int(n_iter) != _current.resolve_mc_iterations():
             new_config = dataclasses.replace(
                 _current,
                 mc_validation_mode=validation_mode,
@@ -604,17 +730,14 @@ def _render_mc_cross_check(budget, sample, ratio_name: str, u_config, state) -> 
 
         # Cached in-session result, retained only for the draw-array views.
         mc_result: Optional[MCValidationResult] = st.session_state.get(mc_cache_key)
-        if mc_result is None:
-            if mc_record is None:
-                st.caption("Click the button above to run the Monte Carlo cross-check.")
-        else:
+        if mc_result is not None:
             if getattr(mc_result, "status", "completed") == "not_supported":
                 st.warning(
                     f"Monte Carlo not supported: {mc_result.scope_note} "
                     f"({mc_result.reason_code})"
                 )
             else:
-                _display_mc_result(mc_result, budget, ratio_name=ratio_name)
+                _display_mc_result(mc_result, budget, ratio_name=ratio_name, sample=sample)
             if getattr(mc_result, "scope_note", ""):
                 st.warning(f"MC approximation note: {mc_result.scope_note}")
             if state.dev_mode:
@@ -760,8 +883,6 @@ def _display_mc_contributors_used(
     element_symbol: str,
 ) -> None:
     """Show the active GUM contributors used by MC for this sample budget."""
-    import pandas as pd
-
     rows = _build_mc_contributor_rows(
         budget, u_config, custom_contributor_library, element_symbol
     )
@@ -771,27 +892,61 @@ def _display_mc_contributors_used(
             return
 
         st.caption("Distributions shown are those used in Monte Carlo sampling.")
-        st.dataframe(
-            pd.DataFrame(rows),
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "Distribution": st.column_config.TextColumn(
-                    "Distribution",
-                    help=(
-                        "'fixed' identifies a contributor whose sampling distribution "
-                        "is defined by its uncertainty model rather than a session setting."
-                    ),
-                ),
-                "u_abs": st.column_config.NumberColumn("u abs", format="%.6g"),
-                "u_rel_permil": st.column_config.NumberColumn(
-                    "u rel (per mil)",
-                    format="%.4g",
-                ),
-                "Share_%": st.column_config.NumberColumn("Share %", format="%.2f"),
-                "DoF": st.column_config.NumberColumn("DoF", format="%.4g"),
-            },
-        )
+        render_table(MC_CONTRIBUTOR_COLUMNS, rows, key="mc_contributors_table")
+
+
+#: Working precision for Monte Carlo contributors (C9).
+MC_CONTRIBUTOR_COLUMNS = [
+    DataColumn("Contributor", "Contributor"),
+    DataColumn("Symbol", "Symbol"),
+    DataColumn("Type", "Type"),
+    DataColumn("u_abs", CONTRIBUTION_COLUMN, kind="working", tooltip=CONTRIBUTION_TOOLTIP),
+    DataColumn("u_rel_permil", RELATIVE_CONTRIBUTION_COLUMN, kind="working", tooltip=CONTRIBUTION_TOOLTIP),
+    DataColumn("Share_%", VARIANCE_SHARE_COLUMN, kind="share"),
+    DataColumn(
+        "Distribution",
+        "Distribution",
+        tooltip=(
+            "'fixed' identifies a contributor whose sampling distribution "
+            "is defined by its uncertainty model rather than a session setting."
+        ),
+    ),
+    DataColumn("DoF", CONTRIBUTOR_DOF_COLUMN, kind="dof", tooltip=DOF_TOOLTIP),
+]
+
+def mc_checkpoint_columns(
+    ratio_name: Optional[str], *, is_delta: bool = False
+) -> list[DataColumn]:
+    """Descriptive checkpoint columns (C10) at diagnostic precision."""
+    mean_header = format_isotope_label(ratio_name) if ratio_name else "Mean"
+    if is_delta:
+        mean_header = f"δ {mean_header} (‰)"
+    return [
+        DataColumn("n_iter", "Draws", kind="count"),
+        DataColumn("mean", mean_header, kind="ratio", csv_header="Mean"),
+        DataColumn("sd", "SD", kind="working"),
+        DataColumn("q2.5", "2.5th percentile", kind="ratio"),
+        DataColumn("q97.5", "97.5th percentile", kind="ratio"),
+        DataColumn("half_width", "Half-width", kind="working"),
+    ]
+
+
+def mc_checkpoint_rows(checkpoints) -> list[dict]:
+    """Rows of the cumulative checkpoint table from ``convergence_checkpoints``.
+
+    Half-width is half the central 95 % interval, (q97.5 - q2.5) / 2.
+    """
+    return [
+        {
+            "n_iter": count,
+            "mean": mean_val,
+            "sd": std_val,
+            "q2.5": q025,
+            "q97.5": q975,
+            "half_width": (q975 - q025) / 2.0,
+        }
+        for count, mean_val, std_val, q025, q975 in checkpoints
+    ]
 
 
 def resolve_live_mc_digest(record, sample, ratio_name, state, budget, u_config=None):
@@ -822,7 +977,7 @@ def resolve_live_mc_digest(record, sample, ratio_name, state, budget, u_config=N
 
 def _get_runtime_mc_ratio_inputs(sample, ratio_name: str, state) -> tuple[Optional[np.ndarray], Optional[float], Optional[np.ndarray]]:
     """Return runtime-filtered ratio values, mean, and inclusion mask for MC."""
-    from domain.filters.outlier import apply_filter, get_filtered_values
+    from domain.filters.outlier import get_filtered_values
     from domain.ratio_selection import get_best_ratio_data as _get_ratio
 
     ratio_cd = _get_ratio(sample, ratio_name)
@@ -859,17 +1014,8 @@ def _get_runtime_mc_ratio_inputs(sample, ratio_name: str, state) -> tuple[Option
         range_mask = np.zeros(len(runtime_mask), dtype=bool)
         if end_idx > start_idx:
             range_mask[start_idx:end_idx] = True
+        # The window restricts the processed mask; no second outlier pass (N3-1).
         runtime_mask &= range_mask
-        if not (int(cycle_range[0]) <= 1 and int(cycle_range[1]) >= len(ratio_cd.values)):
-            finite_visible_mask = runtime_mask & np.isfinite(ratio_cd.values)
-            valid_indices = np.where(finite_visible_mask)[0]
-            if len(valid_indices) >= 3 and filter_method != "None":
-                filtered = apply_filter(
-                    ratio_cd.values[valid_indices],
-                    filter_method,
-                    filter_threshold,
-                )
-                runtime_mask[valid_indices] = filtered.mask
     if len(ratio_values) < 2:
         return ratio_values, None, runtime_mask
 
@@ -1038,7 +1184,9 @@ def _format_optional_uncertainty(value: Optional[float]) -> str:
     return format_uncertainty(value)
 
 
-def _display_mc_result(mc_result, budget, *, ratio_name: Optional[str] = None) -> None:
+def _display_mc_result(
+    mc_result, budget, *, ratio_name: Optional[str] = None, sample=None
+) -> None:
     """Display descriptive cross-check diagnostics and the sample histogram."""
 
     std_difference_pct = getattr(mc_result, "std_difference_pct", None)
@@ -1134,34 +1282,42 @@ def _display_mc_result(mc_result, budget, *, ratio_name: Optional[str] = None) -
         is_delta=is_delta,
         ratio_name=ratio_name,
         coverage_factor_k=k,
+        export_name=chart_export_name(
+            session_export_stem(),
+            getattr(sample, "name", None),
+            f"run{sample.run_number}" if getattr(sample, "run_number", None) is not None else None,
+            ratio_name,
+            "MonteCarlo",
+        ),
     )
 
     if mc_result.convergence_checkpoints:
-        import pandas as pd
-
-        checkpoint_df = pd.DataFrame(
-            [
-                {
-                    "n_iter": count,
-                    "mean": mean_val,
-                    "sd": std_val,
-                    "q2.5": q025,
-                    "q97.5": q975,
-                    "half_width": (q975 - q025) / 2.0,
-                }
-                for count, mean_val, std_val, q025, q975 in mc_result.convergence_checkpoints
-            ]
-        )
+        checkpoint_rows = mc_checkpoint_rows(mc_result.convergence_checkpoints)
         with st.expander("Cumulative Monte Carlo checkpoints", expanded=False):
             st.caption(
                 "Stability values above compare the earlier checkpoints against "
                 "the final run."
             )
-            st.dataframe(
-                checkpoint_df,
-                width="stretch",
-                hide_index=True,
+            # The checkpoints are in no Export file, hence the CSV download
+            # (owner decision 2026-12-17).
+            render_table(
+                mc_checkpoint_columns(ratio_name, is_delta=is_delta),
+                checkpoint_rows,
+                key="mc_checkpoints_table",
+                csv_name=mc_checkpoints_csv_name(ratio_name, sample),
             )
+
+
+def mc_checkpoints_csv_name(ratio_name: Optional[str], sample) -> str:
+    """File name of the C10 checkpoints CSV: ratio and run number only (the
+    sample name may hold characters unsafe in file names)."""
+    parts = ["mc_checkpoints"]
+    if ratio_name:
+        parts.append(str(ratio_name).replace("/", "_"))
+    run_number = getattr(sample, "run_number", None)
+    if run_number is not None:
+        parts.append(f"run{run_number}")
+    return "_".join(parts) + ".csv"
 
 
 def _render_mc_histogram(
@@ -1171,6 +1327,7 @@ def _render_mc_histogram(
     is_delta: bool = False,
     ratio_name: Optional[str] = None,
     coverage_factor_k: Optional[float] = None,
+    export_name: str = "traceiso_MonteCarlo",
 ) -> None:
     """Render one publication-styled MC figure for display and download."""
     fig = _build_mc_histogram_figure(
@@ -1185,7 +1342,8 @@ def _render_mc_histogram(
     st.plotly_chart(
         fig,
         width="stretch",
-        config=get_plotly_config(width=1400, height=850),
+        height=650,
+        config=get_plotly_config(export_name, width=1400, height=850),
     )
 
 

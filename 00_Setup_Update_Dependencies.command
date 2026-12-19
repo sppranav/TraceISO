@@ -18,10 +18,14 @@ echo "     TraceISO - Setup / Dependency Update (macOS)"
 echo "==================================================="
 echo
 
+# LA3 (UI/UX plan 2): each stage sets STAGE and NEXT_STEP before it runs, and
+# calls "fail $?" so the failed command's exit code is reported.
+STAGE="Preparing setup"
+NEXT_STEP="run this setup again."
 fail() {
     echo
-    echo "Setup failed. Review the messages above for the failing package"
-    echo "or network request."
+    echo "Setup failed at: $STAGE (exit code ${1:-unknown})."
+    echo "Next step: $NEXT_STEP"
     echo
     read -r -p "Press Return to close this window."
     exit 1
@@ -50,18 +54,76 @@ if [ -z "$PYTHON_CMD" ]; then
     exit 1
 fi
 
-echo "[Setup] Using $("$PYTHON_CMD" --version 2>&1) at $(command -v "$PYTHON_CMD")"
+venv_stop() {
+    echo
+    echo "No packages were changed. Rename or delete the venv folder,"
+    echo "then run this setup again to create a new environment."
+    echo
+    read -r -p "Press Return to close this window."
+    exit 1
+}
 
-if [ ! -x "venv/bin/python" ]; then
+# An existing environment is used as it is, so check its own Python: every
+# pip step below runs with it, not with the interpreter found above.
+if [ -x "venv/bin/python" ]; then
+    if ! venv/bin/python -c 'import sys; print("[Setup] Using the existing environment in venv: Python " + sys.version.split()[0] + " at " + sys.executable)'; then
+        echo
+        echo "Error: the existing environment in the venv folder does not run."
+        echo "Its Python may have been removed or moved."
+        venv_stop
+    fi
+    if ! venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+        echo
+        echo "Error: the existing environment in the venv folder uses Python older than 3.10."
+        echo "TraceISO requires Python 3.10 or newer."
+        venv_stop
+    fi
+    VENV_PLAN="update"
+else
+    echo "[Setup] Using $("$PYTHON_CMD" --version 2>&1) at $(command -v "$PYTHON_CMD")"
+    VENV_PLAN="create"
+fi
+
+# Nothing has been written yet: say what setup will do and ask first.
+# Only Y (or yes) continues; Return alone or a closed input cancels.
+echo
+echo "[Setup] Folder: $PWD"
+if [ "$VENV_PLAN" = "create" ]; then
+    echo "[Setup] A new environment will be created in the venv folder."
+else
+    echo "[Setup] The packages in the existing venv folder will be installed or updated."
+fi
+echo "[Setup] Internet access is needed to download packages from the Python Package Index (pypi.org)."
+echo
+read -r -p "Continue with setup? [Y/N] " answer
+case "$answer" in
+    [Yy]|[Yy][Ee][Ss]) ;;
+    *)
+        echo
+        echo "Setup cancelled. Nothing was changed."
+        echo "Run this setup again and type Y to continue."
+        echo
+        read -r -p "Press Return to close this window."
+        exit 1
+        ;;
+esac
+
+if [ "$VENV_PLAN" = "create" ]; then
     echo "[Setup] Creating virtual environment..."
-    "$PYTHON_CMD" -m venv venv || fail
+    STAGE="Creating the virtual environment"
+    NEXT_STEP="make sure this folder is writable and is not inside a ZIP preview, then run this setup again."
+    "$PYTHON_CMD" -m venv venv || fail $?
 fi
 
 echo "[Setup] Updating pip..."
-venv/bin/python -m pip install --upgrade pip || fail
+STAGE="Updating pip"
+NEXT_STEP="check that this Mac can reach pypi.org, then run this setup again."
+venv/bin/python -m pip install --upgrade pip || fail $?
 
 echo "[Setup] Installing application dependencies..."
-venv/bin/python -m pip install -r requirements.txt || fail
+STAGE="Installing application dependencies"
+NEXT_STEP="check that this Mac can reach pypi.org and look above for the first package named in an error, then run this setup again."
+venv/bin/python -m pip install -r requirements.txt || fail $?
 
 # The PyQt5 desktop tools are optional on macOS: the main Streamlit app does
 # not need them, and no PyQt5 wheel exists for some Python/macOS combinations.
@@ -88,7 +150,9 @@ else
 fi
 
 echo "[Setup] Checking dependency compatibility..."
-venv/bin/python -m pip check || fail
+STAGE="Checking dependency compatibility"
+NEXT_STEP="the installed packages conflict. Delete the venv folder, then run this setup again to create a clean environment."
+venv/bin/python -m pip check || fail $?
 
 cp -f requirements.txt venv/.requirements.snapshot
 

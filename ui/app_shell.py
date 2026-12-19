@@ -10,13 +10,20 @@ from ui.navigation import (
     MAIN_SECTION_KEY,
     MAIN_SECTION_LABELS,
     MAIN_SECTION_WIDGET_KEY,
-    SESSION_KEY_LAST_EDITED_SAMPLE_NAME,
+    SESSION_KEY_CLASSIFICATION_PENDING,
+    SESSION_KEY_INSPECTOR_EDIT_HANDOFF,
     SESSION_KEY_SAMPLE_SEARCH_FILTER,
     SESSION_KEY_THEME_NAME,
     consume_main_section_request,
     is_sticky_widget_key,
 )
-from ui.utils import finalize_processing_run, get_processing_status_message
+from ui.utils import (
+    finalize_processing_run,
+    get_processing_status_message,
+    last_run_failure,
+    record_run_failure,
+    settings_changed_since_processing,
+)
 
 _MIN_STREAMLIT = (1, 52, 1)
 
@@ -72,7 +79,9 @@ def render_status_banner(state=None) -> None:
             f"{len(state.samples)} samples"
         )
         msg = f"{context} — {msg}"
-        if level == "warning":
+        if level == "error":
+            st.error(msg)
+        elif level == "warning":
             st.warning(msg)
         elif level == "info":
             st.info(msg)
@@ -155,11 +164,151 @@ def _render_selected_section(selected: str, section_renderers: dict) -> None:
         renderer()
 
 
+def _run_blocker(state) -> str | None:
+    """Why Execute Data Reduction cannot run now, or ``None`` when it can.
+
+    Must be called after the settings panel has rendered in this run, so its
+    list of invalid entries is current.
+    """
+    from ui.components.settings_panel import settings_input_errors
+
+    if not state.has_data:
+        return None
+    if all(sample.metadata.get("excluded", False) for sample in state.samples):
+        return (
+            "Include at least one measurement in the Include column of "
+            "**Classify samples** to run data reduction."
+        )
+    errors = settings_input_errors()
+    if errors:
+        names = ", ".join(error.lower() for error in errors)
+        return f"Fix the {names} under **Configure processing** to run data reduction."
+    return None
+
+
 def _commit_sample_classification_changes(updated_samples) -> None:
     """Persist classification edits and invalidate stale processed results."""
     state = get_state()
     state.samples = updated_samples
     state.invalidate_processed_result()
+
+
+# --------------------------------------------- staged bulk classification
+#
+# "All STD/SMP/BLK", Search & assign and Restore can change many runs and clear
+# the processed result, so a click only stages the action. Nothing changes
+# until the user presses Apply changes; Cancel drops it.
+
+
+def _run_ids(samples) -> tuple:
+    return tuple(str(sample.observation_id) for sample in samples)
+
+
+def _stage_classification_action(samples, kind: str, new_type: str, term: str = "") -> None:
+    st.session_state[SESSION_KEY_CLASSIFICATION_PENDING] = {
+        "kind": kind,
+        "type": new_type,
+        "term": term,
+        "runs": _run_ids(samples),
+    }
+
+
+def _drop_classification_action() -> None:
+    st.session_state.pop(SESSION_KEY_CLASSIFICATION_PENDING, None)
+
+
+def _pending_classification_update(samples, pending: dict):
+    """The samples the staged action would commit, recomputed from *samples*."""
+    from ui.components.sample_editor import apply_batch_type, apply_filtered_type
+
+    if pending.get("kind") == "match":
+        return apply_filtered_type(samples, pending.get("term", ""), pending["type"])
+    return apply_batch_type(samples, pending["type"])
+
+
+def _plural(n: int, singular: str, plural: str) -> str:
+    return f"{n} {singular if n == 1 else plural}"
+
+
+def _classification_confirmation_text(pending: dict, previous, updated) -> tuple[str, str]:
+    """(question, change summary) for the confirmation panel."""
+    from ui.components.sample_editor import count_restore_changes, describe_type_transitions
+
+    if pending.get("kind") == "batch" and pending["type"] == "RESET":
+        n_type, n_included, n_excluded = count_restore_changes(previous, updated)
+        summary = (
+            "Restore types and inclusion as loaded: "
+            f"{_plural(n_type, 'type change', 'type changes')}, "
+            f"{_plural(n_included, 'measurement', 'measurements')} included again"
+        )
+        if n_excluded:
+            summary += f", {_plural(n_excluded, 'measurement', 'measurements')} excluded again"
+        return "**Restore classifications and inclusion?**", summary + "."
+    if pending.get("kind") == "match":
+        question = (
+            f"**Set samples matching “{pending.get('term', '')}” "
+            f"to {pending['type']}?**"
+        )
+    else:
+        question = f"**Set all samples to {pending['type']}?**"
+    return question, describe_type_transitions(previous, updated) + "."
+
+
+def _render_classification_confirmation(state) -> None:
+    """Show the staged bulk action with its effect, and Apply or Cancel it."""
+    pending = st.session_state.get(SESSION_KEY_CLASSIFICATION_PENDING)
+    if not isinstance(pending, dict) or not pending.get("type"):
+        return
+    # Staged for another file, or no longer changing anything: drop it.
+    if tuple(pending.get("runs", ())) != _run_ids(state.samples):
+        _drop_classification_action()
+        return
+    from ui.components.sample_editor import clear_sample_editor_state, count_classification_changes
+
+    updated = _pending_classification_update(state.samples, pending)
+    if not count_classification_changes(state.samples, updated):
+        _drop_classification_action()
+        return
+
+    question, summary = _classification_confirmation_text(pending, state.samples, updated)
+    with st.container(border=True, key="classification_pending_panel"):
+        st.markdown(question)
+        st.markdown(summary)
+        if state.has_result:
+            st.warning(
+                "The completed data reduction will be cleared. "
+                "Run Execute Data Reduction again."
+            )
+        # Edits in the table form stay in the browser until it is submitted,
+        # so they cannot be detected here; the warning is always shown.
+        st.caption("Unapplied table edits will be discarded.")
+        col_apply, col_cancel = st.columns(2)
+        with col_apply:
+            apply_clicked = st.button(
+                "Apply changes",
+                type="primary",
+                width="stretch",
+                key="classification_pending_apply",
+            )
+        with col_cancel:
+            cancel_clicked = st.button(
+                "Cancel",
+                width="stretch",
+                key="classification_pending_cancel",
+            )
+    if apply_clicked:
+        _drop_classification_action()
+        _commit_sample_classification_changes(updated)
+        clear_sample_editor_state()
+        st.rerun()
+    elif cancel_clicked:
+        _drop_classification_action()
+        st.rerun()
+
+
+def _matching_samples_phrase(n: int) -> str:
+    """'The matching sample is' / 'All 3 matching samples are'."""
+    return "The matching sample is" if n == 1 else f"All {n} matching samples are"
 
 
 def _render_overview_tab() -> None:
@@ -169,6 +318,9 @@ def _render_overview_tab() -> None:
         apply_batch_type,
         apply_filtered_type,
         clear_sample_editor_state,
+        count_classification_changes,
+        count_name_matches,
+        record_inspector_handoff,
         render_batch_type_buttons,
         render_sample_editor,
         render_search_assign,
@@ -182,8 +334,9 @@ def _render_overview_tab() -> None:
         st.info("Upload an HDF5 file using the sidebar to get started.")
         return
 
-    st.markdown("### Prepare this analytical session")
-    st.caption("Classify samples, configure processing, and execute data reduction.")
+    # The tab name and the panel headings ("1 · Classify", "2 · Configure",
+    # "3 · Run") name the steps; no page heading or overview caption repeats
+    # them.
     progress_slot = st.empty()
 
     # Classification and processing share the width; Run sits beneath both.
@@ -192,7 +345,6 @@ def _render_overview_tab() -> None:
         classify_col, workflow_col = st.columns(2, gap="medium")
     with classify_col, workspace_panel(
         "Classify samples",
-        subtitle="Review the detected sample classifications.",
         eyebrow="1 · Classify",
         key="session_classify",
     ):
@@ -208,28 +360,51 @@ def _render_overview_tab() -> None:
             )
         )
 
-        # Show feedback for last edited sample (auto-clears when Inspector tab is opened)
-        last_edited = st.session_state.get(SESSION_KEY_LAST_EDITED_SAMPLE_NAME)
-        if last_edited:
-            st.success(f"Updated **{last_edited}**. Go to **Sample Inspector** to view.")
+        # Feedback for the last committed table edit. The hand-off clears when
+        # the Inspector consumes it or the user navigates to a sample explicitly.
+        handoff = st.session_state.get(SESSION_KEY_INSPECTOR_EDIT_HANDOFF)
+        if isinstance(handoff, dict) and handoff.get("name"):
+            st.success(f"Updated **{handoff['name']}**. Go to **Sample Inspector** to view.")
 
-        # Batch buttons
+        # Batch buttons. A click that changes nothing keeps the processed
+        # result; a real change is staged for confirmation below, and only
+        # Apply changes commits it (and invalidates the result).
         batch_type = render_batch_type_buttons()
         if batch_type:
-            _commit_sample_classification_changes(
-                apply_batch_type(state.samples, batch_type)
-            )
-            clear_sample_editor_state()
-            st.rerun()
+            _drop_classification_action()
+            updated = apply_batch_type(state.samples, batch_type)
+            if count_classification_changes(state.samples, updated):
+                _stage_classification_action(state.samples, "batch", batch_type)
+            elif batch_type == "RESET" and not state.original_samples:
+                st.info(
+                    "No original classification is recorded for this session, "
+                    "so there is nothing to restore."
+                )
+            elif batch_type == "RESET":
+                st.info(
+                    "Nothing to restore: every sample already has its original "
+                    "type and Include setting."
+                )
+            else:
+                st.info(f"All samples are already {batch_type}. Nothing changed.")
 
         # Search & assign
         search_term, assign_type = render_search_assign(state.samples)
         if search_term and assign_type:
-            _commit_sample_classification_changes(
-                apply_filtered_type(state.samples, search_term, assign_type)
-            )
-            clear_sample_editor_state()
-            st.rerun()
+            _drop_classification_action()
+            updated = apply_filtered_type(state.samples, search_term, assign_type)
+            if count_classification_changes(state.samples, updated):
+                _stage_classification_action(
+                    state.samples, "match", assign_type, term=search_term
+                )
+            else:
+                n_matches = count_name_matches(state.samples, search_term)
+                st.info(
+                    f"{_matching_samples_phrase(n_matches)} already {assign_type}. "
+                    "Nothing changed."
+                )
+
+        _render_classification_confirmation(state)
 
         # Editable table — filtered to match the live search term (if any)
         active_filter = st.session_state.get(
@@ -260,13 +435,14 @@ def _render_overview_tab() -> None:
             st.rerun()
 
         if apply_table_changes and changed:
+            previous_samples = list(state.samples)
             _commit_sample_classification_changes(updated_samples)
+            record_inspector_handoff(previous_samples, updated_samples)
             clear_sample_editor_state()
             st.rerun()
 
     with workflow_col, workspace_panel(
         "Configure processing",
-        subtitle="Choose ratios and processing settings for this session.",
         eyebrow="2 · Configure",
         key="session_configure",
     ):
@@ -311,7 +487,18 @@ def _render_overview_tab() -> None:
         eyebrow="3 · Run",
         key="session_run",
     ):
-        if state.has_result and status_level == "warning":
+        run_blocker = _run_blocker(state)
+        failure = last_run_failure()
+        if run_blocker:
+            st.warning(run_blocker)
+        elif failure:
+            body = f"**Last attempt failed** ({failure['at']})\n\n{failure['error']}"
+            if state.has_result:
+                body += "\n\nResults shown are from the previous successful run."
+                if settings_changed_since_processing(state):
+                    body += " Current settings also differ from those results."
+            st.error(body)
+        elif state.has_result and status_level == "warning":
             st.warning(
                 "**Results need updating**\n\n"
                 "Current settings differ from the last processed configuration."
@@ -322,7 +509,7 @@ def _render_overview_tab() -> None:
             "Execute Data Reduction",
             type="primary",
             width="stretch",
-            disabled=not state.has_data,
+            disabled=not state.has_data or run_blocker is not None,
         ):
             with st.spinner("Processing..."):
                 _run_processing()
@@ -335,7 +522,9 @@ def _render_overview_tab() -> None:
     # Retain the existing visualization as secondary content; it is still
     # constructed exactly once and no longer displaces the primary workflow.
     with st.expander("Run Sequence", expanded=False):
-        render_run_sequence(state.samples, state.selected_sample_idx)
+        # The chart draws the loaded runs; the selection index may refer to the
+        # processed list, which is ordered differently, so match by identity.
+        render_run_sequence(state.samples, state.selected_loaded_sample_idx)
 
 
 def _run_processing() -> None:
@@ -351,6 +540,10 @@ def _run_processing() -> None:
         from ui.diagnostics import timed
         from ui.utils import get_cycle_ranges
 
+        # Execute must not rely on the per-rerun sync in run() (X1, R6).
+        from ui.uncertainty_sync import sync_uncertainty_config_with_processing
+
+        sync_uncertainty_config_with_processing(state)
         result = timed("Data reduction")(process_samples)(
             state.samples,
             state.element_config,
@@ -366,11 +559,17 @@ def _run_processing() -> None:
         st.rerun()
 
     except Exception as e:
+        # Kept until the next successful run, so the header and Run panel keep
+        # reporting the failure instead of the previous run's success.
+        record_run_failure(e)
         st.error(f"Processing error: {e}")
         if state.dev_mode:
             from ui.diagnostics import record_error
             record_error("ui/app_shell.py", e)
             st.exception(e)
+        else:
+            # Rerun so the header, rendered before the button, shows it too.
+            st.rerun()
 
 
 def _render_inspector_tab() -> None:
@@ -403,6 +602,28 @@ def _render_export_tab() -> None:
     render_export_tab()
 
 
+def _sync_uncertainty_config() -> None:
+    """Bring the uncertainty settings into step before any header, tab or budget.
+
+    Runs on every rerun after the sidebar, which commits a file or session
+    load; a settings change commits ``processing_config`` and reruns (X1, R6).
+    A failure is shown, not hidden: budgets built from an unsynchronized
+    configuration could differ between views.
+    """
+    try:
+        from ui.uncertainty_sync import sync_uncertainty_config_with_processing
+
+        sync_uncertainty_config_with_processing(get_state())
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).exception("Uncertainty settings sync failed: %s", exc)
+        st.error(
+            "The uncertainty settings could not be brought into step with the "
+            f"processing settings: {exc}. Uncertainty budgets may be out of date."
+        )
+
+
 def run() -> None:
     """Main entry point for the application."""
     _assert_streamlit_version()  # item 71
@@ -417,6 +638,8 @@ def run() -> None:
         render_sidebar()
     except Exception as exc:
         sidebar_error = exc
+
+    _sync_uncertainty_config()
 
     # item 63: protect header rendering — an exception in get_processing_status_message
     # or _build_ratio_summary must not produce a raw Streamlit error page.

@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QMainWindow, QSplitter, QStatusBar, QToolBar, QAction,
     QMessageBox, QFileDialog, QInputDialog, QWidget, QVBoxLayout,
     QLabel, QDialog, QTextEdit, QDialogButtonBox, QStyle, QLineEdit, QListWidget, QListWidgetItem, QApplication, QShortcut,
+    QHBoxLayout, QPushButton,
 )
 
 from tools.qt_runtime import mono_font_family
@@ -32,6 +33,26 @@ from tools.crm_manager.widgets.workflow import new_crm, replacement_summary, con
 
 
 _DEFAULT_JSON = DEFAULT_CRM_LIBRARY_PATH
+
+DRAFT_PROMPT_TEXT = (
+    "Apply these form edits to the working library? Applying does not write "
+    "to disk; use Save Library to Disk for that."
+)
+_RELOAD_REMINDER = "In TraceISO, open Advanced → Reload CRM Library to load these changes."
+# UI/UX small defects G7 and G8.
+RATIO_DELETE_HINT = (
+    "Select the reference material to delete it, or remove a ratio with "
+    "− Remove Ratio in the editor."
+)
+FILTER_OUTSIDE_NOTE = "Current record is outside the filter"
+FILTER_NO_MATCH_NOTE = "No matching materials or elements"
+
+
+def _change_summary(n_materials: int, n_settings: int) -> str:
+    """For example: 1 reference material and 2 element settings changed."""
+    materials = "reference material" if n_materials == 1 else "reference materials"
+    settings = "element setting" if n_settings == 1 else "element settings"
+    return f"{n_materials} {materials} and {n_settings} {settings} changed."
 
 
 class CRMManagerWindow(QMainWindow):
@@ -119,6 +140,28 @@ class CRMManagerWindow(QMainWindow):
         self._act_validate.triggered.connect(self._on_validate)
         tb.addAction(self._act_validate)
         style_toolbar(tb, primary=self._act_save, destructive=self._act_del)
+        self._toolbar = tb
+
+    def _fit_toolbar(self) -> None:
+        """Drop the toolbar icons when icon-and-text buttons do not fit.
+
+        At the 960 px minimum width the icon-and-text buttons need about
+        1070 px with Segoe UI, so Validate went into the overflow menu
+        (owner's manual check 3.1). Text only saves about 170 px; the labels,
+        which the user guide quotes, stay the same.
+        """
+        tb = getattr(self, "_toolbar", None)
+        if tb is None:
+            return
+        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        tb.layout().invalidate()
+        if tb.sizeHint().width() > self.width():
+            tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            tb.layout().invalidate()
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._fit_toolbar()
 
     def _build_central(self):
         splitter = QSplitter(Qt.Horizontal)
@@ -132,6 +175,20 @@ class CRMManagerWindow(QMainWindow):
         self._search.setPlaceholderText("Search CRM or element...")
         self._search.textEdited.connect(self._filter_tree)
         browser_layout.addWidget(self._search)
+        # Under the search box: whether the filter hides the open record or
+        # matches nothing (G8). Hidden while neither applies.
+        self._filter_note = QWidget()
+        note_row = QHBoxLayout(self._filter_note)
+        note_row.setContentsMargins(0, 0, 0, 0)
+        self._filter_note_label = QLabel()
+        self._filter_note_label.setWordWrap(True)
+        self._filter_clear = QPushButton("Clear")
+        self._filter_clear.setToolTip("Clear the search and show every element")
+        self._filter_clear.clicked.connect(self._clear_filter)
+        note_row.addWidget(self._filter_note_label, 1)
+        note_row.addWidget(self._filter_clear)
+        self._filter_note.setVisible(False)
+        browser_layout.addWidget(self._filter_note)
         browser_layout.addWidget(self._tree)
         splitter.addWidget(browser)
         delete_key = QShortcut(QKeySequence(Qt.Key_Delete), self._tree)
@@ -159,6 +216,7 @@ class CRMManagerWindow(QMainWindow):
 
         # Connections
         self._tree.crm_selected.connect(self._on_crm_selected)
+        self._tree.ratio_selected.connect(self._on_ratio_selected)
         self._tree.element_selected.connect(self._on_element_selected)
         self._tree.selection_cleared.connect(self._on_selection_cleared)
         self._editor.crm_saved.connect(self._on_crm_saved)
@@ -174,6 +232,7 @@ class CRMManagerWindow(QMainWindow):
         self._tree.populate(self._library)
         if select:
             self._tree.select_crm(*select)
+        self._update_filter_note()
 
     def _update_status(self):
         n_elem = len(self._library.elements)
@@ -189,23 +248,44 @@ class CRMManagerWindow(QMainWindow):
         self._unsaved = True
         self._update_status()
 
-    def _changed_crm_count(self) -> int:
-        """Return count of CRM entries whose serialized payload changed."""
+    def _changed_counts(self) -> tuple[int, int]:
+        """(reference materials, element settings) whose payload differs from disk.
+
+        An element's settings are its payload without ``reference_materials``
+        (normalization ratios, masses, default material...), so an edit made
+        only at element level is counted too.
+        """
         try:
             old = _library_to_dict(load_library(self._json_path))
         except Exception:  # noqa: BLE001 - missing/unreadable existing file
             old = {"elements": {}}
         new = _library_to_dict(self._library)
-        old_entries = {}
-        new_entries = {}
-        for symbol, elem in old.get("elements", {}).items():
-            for name, payload in elem.get("reference_materials", {}).items():
-                old_entries[(symbol, name)] = payload
-        for symbol, elem in new.get("elements", {}).items():
-            for name, payload in elem.get("reference_materials", {}).items():
-                new_entries[(symbol, name)] = payload
-        keys = set(old_entries) | set(new_entries)
-        return sum(1 for key in keys if old_entries.get(key) != new_entries.get(key))
+
+        def split(library: dict) -> tuple[dict, dict]:
+            materials: dict = {}
+            settings: dict = {}
+            for symbol, elem in library.get("elements", {}).items():
+                for name, payload in elem.get("reference_materials", {}).items():
+                    materials[(symbol, name)] = payload
+                settings[symbol] = {
+                    key: value for key, value in elem.items()
+                    if key != "reference_materials"
+                }
+            return materials, settings
+
+        old_materials, old_settings = split(old)
+        new_materials, new_settings = split(new)
+
+        def differing(before: dict, after: dict) -> int:
+            return sum(
+                1 for key in set(before) | set(after)
+                if before.get(key) != after.get(key)
+            )
+
+        return (
+            differing(old_materials, new_materials),
+            differing(old_settings, new_settings),
+        )
 
     # Toolbar actions
 
@@ -270,10 +350,33 @@ class CRMManagerWindow(QMainWindow):
             _ROLE_TYPE, _ROLE_ELEMENT, _ROLE_CRM,
         )
 
+        # Read everything from the tree item now. Applying a pending form edit
+        # below rebuilds the tree, which deletes this item.
         node_type = item.data(0, _ROLE_TYPE)
         element = item.data(0, _ROLE_ELEMENT)
+        crm_name = item.data(0, _ROLE_CRM) if node_type == "crm" else None
+        editing_this_record = (
+            node_type == "crm"
+            and self._editor._mode == "crm"
+            and self._editor._current_element == element
+            and self._editor._current_crm == crm_name
+        )
+        del item, items
 
-        if node_type == "ratio" or not self._resolve_draft():
+        if node_type == "ratio":
+            # Delete removes whole records; a ratio is removed in the editor.
+            # Say so rather than doing nothing (G7).
+            self._statusbar.showMessage(RATIO_DELETE_HINT, 8000)
+            return
+        if not self._resolve_draft():
+            return
+        if editing_this_record and self._editor._current_crm:
+            # The applied edit may have renamed the record being deleted.
+            crm_name = self._editor._current_crm
+        if node_type == "crm" and self._library.get_crm(element, crm_name) is None:
+            self._statusbar.showMessage(
+                f"{crm_name} is no longer in {element}; nothing was deleted.", 8000,
+            )
             return
 
         if node_type == "element":
@@ -289,7 +392,6 @@ class CRMManagerWindow(QMainWindow):
                 self._refresh_tree()
 
         elif node_type == "crm":
-            crm_name = item.data(0, _ROLE_CRM)
             msg = "Delete '{}' from {}?".format(crm_name, element)
             reply = QMessageBox.question(
                 self, "Delete CRM", msg,
@@ -325,6 +427,11 @@ class CRMManagerWindow(QMainWindow):
             QMessageBox.critical(self, "Import Error", str(exc))
 
     def _on_export(self):
+        # Like Save and Validate: an edit visible in the form must not be left
+        # out of the exported copy without the user deciding (Apply, Discard
+        # or Cancel).
+        if not self._resolve_draft():
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export CRM Library", "crm_library.json",
             "JSON Files (*.json);;All Files (*)",
@@ -352,7 +459,8 @@ class CRMManagerWindow(QMainWindow):
             save_library(self._library, target)
             QMessageBox.information(
                 self, "Exported",
-                "Saved to {}".format(target.name),
+                f"Exported a copy to {target}. "
+                "The library file this window edits was not changed.",
             )
         except CRMPayloadError as invalid:
             QMessageBox.critical(self, "Export Error", str(invalid))
@@ -368,7 +476,7 @@ class CRMManagerWindow(QMainWindow):
             # the application reads as absent or reinterprets (audit A089).
             # The model gate in save_library refuses either way; asking first
             # only lets the message name what to correct.
-            changed = self._changed_crm_count()
+            n_materials, n_settings = self._changed_counts()
             write_warnings: list = []
             self._loaded_revision = save_library(
                 self._library,
@@ -382,15 +490,13 @@ class CRMManagerWindow(QMainWindow):
             # silence it replaces (audit A084).
             self._unsaved = False
             self._update_status()
+            changes = _change_summary(n_materials, n_settings)
             summary = (
-                f"Saved {self._json_path.name}; "
-                f"{changed} CRM entr{'y' if changed == 1 else 'ies'} changed. "
-                "Click Reload CRM Library in TraceISO to apply changes."
+                f"Saved {self._json_path.name}; {changes} {_RELOAD_REMINDER}"
             )
             body = (
                 f"Saved {self._json_path.name}.\n\n"
-                f"{changed} CRM entr{'y' if changed == 1 else 'ies'} changed.\n"
-                "Click Reload CRM Library in TraceISO to apply changes."
+                f"{changes}\n{_RELOAD_REMINDER}"
             )
             if write_warnings:
                 detail = "\n".join(w.message for w in write_warnings)
@@ -444,7 +550,9 @@ class CRMManagerWindow(QMainWindow):
         if issue is None or not self._resolve_draft():
             return
         self._search.clear()
+        self._filter = ""
         self._tree.filter_text("")
+        self._update_filter_note()
         if self._library.get_crm(issue.element, issue.crm):
             self._tree.select_crm(issue.element, issue.crm)
         else:
@@ -461,18 +569,33 @@ class CRMManagerWindow(QMainWindow):
         self._editor.setFocus()
 
     def _restore_selection(self):
+        """Put the tree back on the node the editor shows, ratio leaf included."""
+        element = self._editor._current_element
+        crm = self._editor._current_crm if self._editor._mode == "crm" else None
+        ratio = None
+        shown = getattr(self, "_shown_node", None)
+        if crm and shown and shown[:2] == (element, crm):
+            ratio = shown[2]
+        self._sync_tree(element, crm, ratio)
+
+    def _sync_tree(self, element, crm=None, ratio=None):
+        """Select a node without re-entering the selection handlers."""
         self._tree.blockSignals(True)
-        self._tree.select_record(self._editor._current_element, self._editor._current_crm if self._editor._mode == "crm" else None)
-        self._tree.blockSignals(False)
+        try:
+            self._tree.select_node(element, crm, ratio)
+        finally:
+            self._tree.blockSignals(False)
 
     def _resolve_draft(self):
         self._editor.commit_active_cell()
         if not self._editor.has_draft:
             return True
+        # Apply, not Save: this only applies to memory. Save is kept for the
+        # close dialog, which does write to disk.
         answer = QMessageBox.question(self, "Pending form edits",
-            "Apply this form to the library before continuing? Save applies to memory only; use Save Library to Disk to persist.",
-            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
-        if answer == QMessageBox.Save:
+            DRAFT_PROMPT_TEXT,
+            QMessageBox.Apply | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer == QMessageBox.Apply:
             return self._editor.apply_draft()
         if answer == QMessageBox.Discard:
             self._editor._discard()
@@ -480,27 +603,66 @@ class CRMManagerWindow(QMainWindow):
         return False
 
     def _filter_tree(self, text):
-        if not self._resolve_draft():
-            self._search.setText(getattr(self, "_filter", ""))
-            return
+        # Filtering changes only which tree nodes are shown, never the editor,
+        # so it does not ask about pending form edits (G8). The draft stays in
+        # the form; a note says when the open record is filtered out.
         self._filter = text
         self._tree.filter_text(text)
+        self._update_filter_note()
+
+    def _clear_filter(self):
+        self._search.clear()
+        self._filter_tree("")
+
+    def _update_filter_note(self):
+        note = ""
+        if getattr(self, "_filter", "").strip():
+            if not self._tree.has_visible_records():
+                note = FILTER_NO_MATCH_NOTE
+            elif self._editor._mode in ("crm", "element") and not self._tree.is_record_visible(
+                self._editor._current_element,
+                self._editor._current_crm if self._editor._mode == "crm" else None,
+            ):
+                note = FILTER_OUTSIDE_NOTE
+        self._filter_note_label.setText(note)
+        self._filter_clear.setVisible(note == FILTER_NO_MATCH_NOTE)
+        self._filter_note.setVisible(bool(note))
 
     def _on_crm_selected(self, element, crm_name):
+        self._on_ratio_selected(element, crm_name, None)
+
+    def _on_ratio_selected(self, element, crm_name, ratio):
+        # The destination is kept as names, not tree items: Apply rebuilds
+        # the tree and its crm_saved handler selects the applied record, so
+        # the tree must be set back to this destination afterwards.
+        opening_this_record = (
+            self._editor._mode == "crm"
+            and (self._editor._current_element, self._editor._current_crm) == (element, crm_name)
+        )
         if not self._resolve_draft():
             self._restore_selection()
             return
-        self._editor.show_crm(element, crm_name)
+        if opening_this_record and self._editor._current_crm:
+            # Apply may have renamed the record the user is moving within.
+            crm_name = self._editor._current_crm
+        self._editor.show_crm(element, crm_name, ratio=ratio)
+        self._shown_node = (element, crm_name, ratio)
+        self._sync_tree(element, crm_name, ratio)
+        self._update_filter_note()
 
     def _on_element_selected(self, element):
         if not self._resolve_draft():
             self._restore_selection()
             return
         self._editor.show_element(element)
+        self._shown_node = (element, None, None)
+        self._sync_tree(element)
+        self._update_filter_note()
 
     def _on_selection_cleared(self):
         if self._resolve_draft():
             self._editor.clear_editor()
+            self._update_filter_note()
         else:
             self._restore_selection()
 

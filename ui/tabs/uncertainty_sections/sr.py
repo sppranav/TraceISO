@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from html import escape
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from config.settings import UncertaintyConfig
+from ui.components.data_table import DataColumn, table_html
 from ui.formatting import format_uncertainty
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
     _render_equation_note_block,
 )
-from ui.utils import format_sample_display_label, get_cycle_ranges
+from ui.tabs.uncertainty_sections import shared_ui
+from ui.utils import format_sample_display_label, get_cycle_ranges, get_sample_state_key
 
 
 def _enabled_sr_interferents(processing_config, element_config) -> set[str]:
@@ -154,10 +155,12 @@ def _render_interference_section(
         rows.append(
             {
                 "Sample": sample_obj.name,
+                "Run": sample_obj.run_number,
                 # Selection and display are resolved by identity, not by name:
                 # two runs may share a name, and every number in this row
                 # belongs to exactly one of them.
                 "_observation_id": sample_obj.observation_id,
+                "_run_key": get_sample_state_key(sample_obj),
                 "_sample_label": format_sample_display_label(sample_obj),
                 "n": int(sample_obj.n_cycles),
                 "u_interf": float(result.u_interf_abs),
@@ -192,13 +195,13 @@ def _render_interference_section(
     _interf_labels = dict(
         zip(detail_df["_observation_id"], detail_df["_sample_label"])
     )
-    if st.session_state.get("uncertainty_interference_sample") not in _interf_options:
-        st.session_state.pop("uncertainty_interference_sample", None)
-    selected_observation_id = st.selectbox(
+    selected_observation_id = shared_ui.render_run_selector(
         "Sample for interference diagnostics",
-        options=_interf_options,
-        format_func=lambda key: _interf_labels.get(key, str(key)),
+        _interf_options,
+        _interf_labels,
         key="uncertainty_interference_sample",
+        run_keys=dict(zip(detail_df["_observation_id"], detail_df["_run_key"])),
+        focus_label=shared_ui.focus_run_label(all_samples),
     )
     selected_row = detail_df.loc[
         detail_df["_observation_id"] == selected_observation_id
@@ -321,39 +324,8 @@ def _format_interference_detail_dataframe(
         is_absolute=is_absolute,
         enabled_interferents=enabled_interferents,
     )
-    display_df = working_df[["Sample", "n"] + value_columns].copy()
-    # Show the collision-safe label so two runs sharing a name are not two
-    # identical-looking rows. Absent for a caller that built the frame itself.
-    if "_sample_label" in working_df.columns:
-        display_df["Sample"] = working_df["_sample_label"]
-
-    if "n" in display_df.columns:
-        display_df["n"] = display_df["n"].map(_format_interference_integer)
-    component_columns = [
-        column
-        for column in value_columns
-        if "^2" not in column and column != "Sum u_i^2"
-    ]
-    variance_columns = [column for column in value_columns if "^2" in column]
-    component_decimals = 8 if is_absolute else 5
-    variance_decimals = 14 if is_absolute else 8
-    for column in component_columns:
-        if column in display_df.columns:
-            display_df[column] = display_df[column].map(
-                lambda value: _format_interference_fixed_decimal(
-                    value,
-                    component_decimals,
-                )
-            )
-    for column in variance_columns:
-        if column in display_df.columns:
-            display_df[column] = display_df[column].map(
-                lambda value: _format_interference_fixed_decimal(
-                    value,
-                    variance_decimals,
-                )
-            )
-    return display_df
+    identity = ["Sample", "Run"] if "Run" in working_df.columns else ["Sample"]
+    return working_df[identity + ["n"] + value_columns].copy()
 
 
 def _interference_detail_value_columns(
@@ -452,76 +424,14 @@ def _interference_numeric_series(detail_df: pd.DataFrame, column: str) -> pd.Ser
 
 
 def _render_interference_html_table(display_df: pd.DataFrame) -> None:
-    """Render the interference diagnostic table with stable header styling."""
-    header_style = (
-        "color:#000000 !important;"
-        "-webkit-text-fill-color:#000000 !important;"
-        "background:#F4F5F7;"
-        "font-weight:700;"
-        "text-align:left;"
-    )
-    header_cells = "".join(
-        f'<th style="{header_style}">{escape(str(column))}</th>'
+    """Render raw interference components and variance terms."""
+    kinds = {"Sample": "sample", "Run": "run", "n": "count"}
+    columns = [
+        DataColumn(str(column), "Recorded cycles" if column == "n" else str(column),
+                   kind=kinds.get(column, "working"))
         for column in display_df.columns
-    )
-    body_rows = []
-    text_columns = {"Sample"}
-    for _row_index, row in display_df.iterrows():
-        cells = []
-        for column in display_df.columns:
-            align = "left" if column in text_columns else "right"
-            cells.append(
-                f'<td style="text-align:{align};">'
-                f'{escape(str(row[column]))}</td>'
-            )
-        body_rows.append(f"<tr>{''.join(cells)}</tr>")
-    table_html = (
-        '<table class="interference-detail-table">'
-        f"<thead><tr>{header_cells}</tr></thead>"
-        f"<tbody>{''.join(body_rows)}</tbody>"
-        "</table>"
-    )
-    st.markdown(
-        f"""
-        <style>
-        .interference-detail-table-wrap {{
-            overflow-x: auto;
-            border: 1px solid var(--t-line, #DCDFE5);
-            border-radius: 6px;
-            background: var(--t-bg, #FFFFFF);
-        }}
-        .interference-detail-table {{
-            border-collapse: separate;
-            border-spacing: 0;
-            min-width: max-content;
-            width: 100%;
-            font-family: var(--t-mono, "Consolas", monospace);
-            font-size: 12px;
-            font-feature-settings: "tnum";
-        }}
-        .interference-detail-table th,
-        .interference-detail-table td {{
-            padding: 0.42rem 0.62rem;
-            white-space: nowrap;
-            border-bottom: 1px solid var(--t-line, #DCDFE5);
-            color: var(--t-ink, #0B0F17);
-            text-align: right;
-        }}
-        .interference-detail-table thead th {{
-            position: sticky;
-            top: 0;
-            z-index: 2;
-            color: #000000 !important;
-            -webkit-text-fill-color: #000000 !important;
-        }}
-        .interference-detail-table tbody tr:nth-child(even) td {{
-            background: var(--t-bg-2, #F4F5F7);
-        }}
-        </style>
-        <div class="interference-detail-table-wrap">{table_html}</div>
-        """,
-        unsafe_allow_html=True,
-    )
+    ]
+    st.markdown(table_html(columns, display_df.to_dict("records")), unsafe_allow_html=True)
 
 
 def _render_interference_detail_download(
@@ -549,8 +459,7 @@ def _render_interference_detail_download(
     )
     download_df = working_df[["Sample", "n"] + value_columns].copy()
     if "_sample_label" in working_df.columns:
-        # Same collision-safe label as the on-screen table, so an exported row
-        # can be traced back to one observation.
+        # Preserve the existing download's combined run label.
         download_df.insert(1, "Run", working_df["_sample_label"])
     csv_text = download_df.to_csv(index=False, float_format="%.17g")
     st.download_button(
@@ -560,34 +469,6 @@ def _render_interference_detail_download(
         mime="text/csv",
         key=f"interference_detail_csv_{safe_ratio}_{mode}",
     )
-
-
-def _format_interference_integer(value: object) -> str:
-    """Format an integer-like diagnostic value."""
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return ""
-    if not np.isfinite(numeric_value):
-        return ""
-    return str(int(numeric_value))
-
-
-def _format_interference_fixed_decimal(
-    value: object,
-    decimals: int,
-) -> str:
-    """Format a numeric value as fixed decimal text without scientific notation."""
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return ""
-    if not np.isfinite(numeric_value):
-        return ""
-    text = f"{numeric_value:.{decimals}f}"
-    if numeric_value > 0.0 and float(text) == 0.0:
-        return f"<{10 ** -decimals:.{decimals}f}"
-    return text
 
 
 def _render_bias_checks_section(

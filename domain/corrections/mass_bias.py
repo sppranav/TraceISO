@@ -70,7 +70,8 @@ def calculate_f_factor(
         f = np.log(normalization_ratio_reference / normalization_ratio_measured) / np.log(
             normalization_numerator_mass / normalization_denominator_mass
         )
-    return f
+    valid = np.isfinite(normalization_ratio_measured) & (normalization_ratio_measured > 0)
+    return np.where(valid & np.isfinite(f), f, np.nan)
 
 
 def calculate_gamma(
@@ -171,7 +172,7 @@ def calculate_k_factors(
         normalization_k = normalization_ratio_reference / normalization_ratio_measured
         # Replace non-finite K-factors with nan so individual invalid cycles don't
         # propagate inf into downstream arithmetic (e.g. apply_iif_correction).
-        normalization_k = np.where(np.isfinite(normalization_k), normalization_k, np.nan)
+        normalization_k = np.where(np.isfinite(f_values), normalization_k, np.nan)
         target_k = np.power(normalization_k, target_gamma)
 
     return MassBiasResult(

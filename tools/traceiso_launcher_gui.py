@@ -23,6 +23,114 @@ REQUIREMENTS_FILE = APP_ROOT / "requirements.txt"
 VENV_DIR = APP_ROOT / "venv"
 SNAPSHOT_FILE = VENV_DIR / ".requirements.snapshot"
 
+# Packages the runtime repair force-reinstalls (SetupWorker.run). The install
+# prompt names them, so keep the two in step.
+REPAIR_PACKAGES = ("numpy", "scipy", "pandas<3", "h5py", "pyarrow")
+
+INSTALL_BUSY_MESSAGE = "Installation in progress. Wait for it to finish before closing."
+INSTALL_REFUSED_MESSAGE = "Stop TraceISO before installing packages into its environment."
+SETUP_FAILED_STATUS = "Status: setup failed — see the Setup Log."
+# Upper bound on the package import check. A cold first import of the
+# scientific stack can take tens of seconds; a hung import must not leave
+# the launcher refusing Close and Install for ever.
+RUNTIME_HEALTH_TIMEOUT_S = 120
+CHECK_BUSY_CLOSE_MESSAGE = (
+    "Checking the installation. Close again when the check has finished (at most 2 minutes)."
+)
+CHECK_BUSY_INSTALL_MESSAGE = "Checking the installation. Try again when the check has finished."
+LAUNCH_DURING_INSTALL_MESSAGE = "Installation in progress. Launch TraceISO when it has finished."
+# UI/UX small defects H4 and H5.
+# Limit for the last-resort "cmd /c start" browser request.
+BROWSER_START_TIMEOUT_S = 10
+BROWSER_OPEN_FAILED_STATUS = "TraceISO is running, but the browser did not open. Use Open in Browser."
+TRACEISO_STOPPED_STATUS = "Status: TraceISO stopped."
+LAUNCHER_SUBTITLE = "Starts TraceISO in your browser. Keep this window open while you use it."
+
+# UI/UX plan 2 LA1 (OD12 wording). The check confirms that requirements.txt
+# matches what setup last installed and that the core packages import; it
+# does not show that the packages are the newest, or that a server runs.
+READY_STATUS = "Status: installation checked. Ready to start TraceISO."
+STARTING_STATUS = "Status: starting TraceISO…"
+RUNNING_STATUS = "Status: TraceISO is running."
+# Statuses that claim a TraceISO server this window started; replaced by
+# TRACEISO_STOPPED_STATUS when that server ends.
+_TRACEISO_LIVE_STATUSES = (STARTING_STATUS, RUNNING_STATUS, BROWSER_OPEN_FAILED_STATUS)
+_STATUS_COLOURS = {"neutral": "#7a7269", "ok": "#15803d", "warn": "#c2410c"}
+
+# UI/UX plan 2 LA2: the install button is named from the last check.
+INSTALL_LABEL = "Install"
+INSTALL_UPDATES_LABEL = "Install updates"
+REPAIR_LABEL = "Repair environment"
+INSTALL_TOOLTIPS = {
+    INSTALL_LABEL: "Setup has not completed in this folder. Installs the packages in requirements.txt.",
+    INSTALL_UPDATES_LABEL: (
+        "requirements.txt differs from what setup last installed. "
+        "Installs the packages it now lists."
+    ),
+    REPAIR_LABEL: (
+        "The installation matches requirements.txt. Reinstalls its packages "
+        "(and the scientific packages if the import check failed)."
+    ),
+}
+
+
+def install_button_label(*, environment_installed: bool, requirements_changed: bool) -> str:
+    """Name the install button after what the last check found.
+
+    ``environment_installed`` means setup completed here at least once (the
+    venv interpreter and the requirements snapshot that setup writes last both
+    exist). Requirements that match lead to "Repair environment" whether the
+    import check passed or failed: either way the button re-runs the install.
+    """
+    if not environment_installed:
+        return INSTALL_LABEL
+    if requirements_changed:
+        return INSTALL_UPDATES_LABEL
+    return REPAIR_LABEL
+
+
+def exit_alert(title: str, code, was_ready: bool, log_path) -> tuple:
+    """Title and text of the alert when a tool this window started exits.
+
+    A tool that never became ready failed to launch. One that had started and
+    then exited with an error code stopped; calling that "Launch Failed"
+    misread a successful start (owner's manual check 3.2, plan 2 follow-up).
+    """
+    if was_ready:
+        return f"{title} stopped", f"{title} stopped with exit code {code}.\nLog: {log_path}"
+    return "Launch Failed", f"{title} exited ({code}).\nLog: {log_path}"
+
+
+def _environment_installed() -> bool:
+    return (VENV_DIR / "Scripts" / "python.exe").exists() and SNAPSHOT_FILE.exists()
+
+
+def install_prompt_text(repair_runtime: bool) -> str:
+    """The install confirmation: the steps SetupWorker will actually run."""
+    steps = ["Update pip."]
+    if repair_runtime:
+        names = [name.split("<")[0] for name in REPAIR_PACKAGES]
+        steps.append(
+            "Reinstall " + ", ".join(names[:-1]) + " and " + names[-1]
+            + " (runtime repair; downloads them again)."
+        )
+    steps += [
+        "Install the packages in requirements.txt.",
+        "Check that the installed packages are compatible.",
+    ]
+    lines = "\n".join(f"{n}. {step}" for n, step in enumerate(steps, start=1))
+    return (
+        "This changes the Python environment in the venv folder:\n\n"
+        f"{lines}\n\nContinue?"
+    )
+
+
+def close_prompt_text(titles: List[str]) -> str:
+    return (
+        f"Closing stops: {', '.join(titles)}. "
+        "Keep this window open while using TraceISO."
+    )
+
 _STYLE_SHEET = """
 QWidget {
     background-color: #f8f6f1;
@@ -122,15 +230,25 @@ def _runtime_health_error() -> str | None:
         "import numpy._core._multiarray_umath as _m; "
         "print('ok')"
     )
-    proc = subprocess.run(
-        [str(python_exe), "-c", health_script],
-        cwd=str(APP_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        # On timeout, run() kills the child before raising.
+        proc = subprocess.run(
+            [str(python_exe), "-c", health_script],
+            cwd=str(APP_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=RUNTIME_HEALTH_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            f"Package import check did not finish within {RUNTIME_HEALTH_TIMEOUT_S} s "
+            "and was stopped."
+        )
+    except OSError as exc:
+        return f"Package import check could not start: {exc}"
     if proc.returncode == 0:
         return None
 
@@ -140,16 +258,63 @@ def _runtime_health_error() -> str | None:
     return output or "Unknown runtime import error."
 
 
+_PORT_HOST = "127.0.0.1"  # the --server.address the launcher passes to Streamlit
+_PORT_CONNECT_TIMEOUT_S = 5.0
+_OS_PORT_ATTEMPTS = 5
+NO_FREE_PORT_MESSAGE = (
+    "No free network port was found for TraceISO (tried {start}-{end} and ports offered by the "
+    "operating system). Close other TraceISO or Streamlit windows and try again."
+)
+
+
+def _port_is_free(port: int) -> bool:
+    """True only if a plain bind on the launcher's address succeeds and a connect is refused.
+
+    No SO_REUSEADDR: on Windows it lets the probe bind beside a socket already
+    listening on the port. A plain bind on 127.0.0.1 still succeeds beside a
+    listener on 0.0.0.0 (for example a TraceISO started from a terminal), and
+    Streamlit would then shadow that session for 127.0.0.1 traffic, so a
+    connect must also be refused. A timeout or any other connect error counts
+    as in use. On Windows a refused localhost connect takes about 2 s (SYN
+    retries); only the port finally chosen pays that, because taken ports are
+    rejected by the bind or by an accepted connect.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((_PORT_HOST, port))
+        except OSError:
+            return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(_PORT_CONNECT_TIMEOUT_S)
+        try:
+            probe.connect(("127.0.0.1", port))
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def _find_free_port(start: int = 8501, end: int = 8510) -> int:
+    """First port in start..end that passes _port_is_free, else one from the OS that passes it.
+
+    The range comes first so URLs stay familiar. Raises RuntimeError rather than
+    returning a port that failed the check. A short race remains: another
+    process can take the port between this probe and Streamlit's bind. If
+    Streamlit then cannot bind, the launcher's readiness poll reports the
+    failed start; the token in the URL path keeps any other server from
+    answering the launcher's health check as if it were this launch.
+    """
     for port in range(start, end + 1):
+        if _port_is_free(port):
+            return port
+    for _ in range(_OS_PORT_ATTEMPTS):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return start
+            sock.bind((_PORT_HOST, 0))
+            port = sock.getsockname()[1]
+        if _port_is_free(port):
+            return port
+    raise RuntimeError(NO_FREE_PORT_MESSAGE.format(start=start, end=end))
 
 
 class SetupWorker(QtCore.QThread):
@@ -211,11 +376,7 @@ class SetupWorker(QtCore.QThread):
                         "--force-reinstall",
                         "--no-cache-dir",
                         "--only-binary=:all:",
-                        "numpy",
-                        "scipy",
-                        "pandas<3",
-                        "h5py",
-                        "pyarrow",
+                        *REPAIR_PACKAGES,
                     ]
                 )
                 if code != 0:
@@ -248,7 +409,13 @@ class RuntimeHealthWorker(QtCore.QThread):
     done = QtCore.pyqtSignal(object)
 
     def run(self) -> None:
-        self.done.emit(_runtime_health_error())
+        # Always emit done: if the check raised, the window would never get a
+        # result and Launch would stay disabled with no explanation.
+        try:
+            error = _runtime_health_error()
+        except Exception as exc:  # pragma: no cover - defensive
+            error = f"Package import check failed: {exc}"
+        self.done.emit(error)
 
 
 class LauncherWindow(QtWidgets.QWidget):
@@ -261,6 +428,9 @@ class LauncherWindow(QtWidgets.QWidget):
         self._last_url: str | None = None
         self._runtime_error: str | None = None
         self._can_launch = False
+        # LA1: the TraceISO lifecycle status to restore after a re-check, or
+        # None when this window has no TraceISO starting or running.
+        self._traceiso_status: str | None = None
         self._build_ui()
         self._refresh_state()
         QtCore.QTimer.singleShot(0, self._start_runtime_health_check)
@@ -278,9 +448,9 @@ class LauncherWindow(QtWidgets.QWidget):
         title.setStyleSheet("font-size: 22px; font-weight: 600; color: #1a1715; background: transparent;")
         layout.addWidget(title)
 
-        subtitle = QtWidgets.QLabel(
-            "First run installs dependencies. Later runs launch directly."
-        )
+        # The launcher installs nothing on first run; 01_TraceISO_Launcher.bat
+        # sends an incomplete setup to 00_Setup_Update_Dependencies.bat (H5).
+        subtitle = QtWidgets.QLabel(LAUNCHER_SUBTITLE)
         subtitle.setStyleSheet("color: #7a7269; background: transparent;")
         layout.addWidget(subtitle)
 
@@ -302,8 +472,8 @@ class LauncherWindow(QtWidgets.QWidget):
         layout.addWidget(log_group, 3)
 
         btn_row = QtWidgets.QHBoxLayout()
-        self.preview_btn = QtWidgets.QPushButton("Preview Install Plan")
-        self.install_btn = QtWidgets.QPushButton("Install / Update")
+        self.preview_btn = QtWidgets.QPushButton("Preview requirements")
+        self.install_btn = QtWidgets.QPushButton(INSTALL_LABEL)
         self.install_btn.setProperty("class", "primary")
         self.launch_btn = QtWidgets.QPushButton("Launch TraceISO")
         self.launch_btn.setProperty("class", "primary")
@@ -334,6 +504,12 @@ class LauncherWindow(QtWidgets.QWidget):
             self.requirements_view.setPlainText("requirements.txt not found.")
 
         requirements_changed = _requirements_changed()
+        label = install_button_label(
+            environment_installed=_environment_installed(),
+            requirements_changed=requirements_changed,
+        )
+        self.install_btn.setText(label)
+        self.install_btn.setToolTip(INSTALL_TOOLTIPS[label])
         self._can_launch = False
         if requirements_changed:
             self.status_label.setText("Status: setup required (dependencies not synced).")
@@ -350,37 +526,76 @@ class LauncherWindow(QtWidgets.QWidget):
         self.launch_btn.style().unpolish(self.launch_btn)
         self.launch_btn.style().polish(self.launch_btn)
 
+    def _install_running(self) -> bool:
+        return self.worker is not None and self.worker.isRunning()
+
+    def _check_running(self) -> bool:
+        return self.runtime_worker is not None and self.runtime_worker.isRunning()
+
     def _start_runtime_health_check(self) -> None:
         if _requirements_changed():
             return
-        if self.runtime_worker is not None and self.runtime_worker.isRunning():
+        if self._check_running():
             return
         self.runtime_worker = RuntimeHealthWorker(self)
         self.runtime_worker.done.connect(self._on_runtime_health_done)
+        # Install waits for the check: a check finishing during an install
+        # would re-enable Launch and could auto-launch TraceISO from the venv
+        # pip is changing.
+        self.install_btn.setEnabled(False)
         self.runtime_worker.start()
 
     def _on_runtime_health_done(self, error: object) -> None:
         self._runtime_error = error if isinstance(error, str) else None
         self._can_launch = self._runtime_error is None and not _requirements_changed()
         if self._runtime_error:
+            self._append_log(f"[Check] {self._runtime_error}")
             self.status_label.setText("Status: runtime repair required (package import check failed).")
             self.status_label.setStyleSheet("color: #c2410c; font-weight: 600; font-size: 14px; background: transparent;")
+        elif self._traceiso_status is not None:
+            # A re-check (after a preview) must not say "Ready to start" over
+            # a TraceISO this window is already running.
+            self._set_status(self._traceiso_status, "warn" if self._traceiso_status == BROWSER_OPEN_FAILED_STATUS else "ok")
         else:
-            self.status_label.setText("Status: ready. Dependencies are up to date.")
-            self.status_label.setStyleSheet("color: #15803d; font-weight: 600; font-size: 14px; background: transparent;")
-        self.launch_btn.setEnabled(self._can_launch)
+            self._set_status(READY_STATUS, "ok")
+        busy = self._install_running()
+        self.launch_btn.setEnabled(self._can_launch and not busy)
+        self.install_btn.setEnabled(not busy)
         QtCore.QTimer.singleShot(0, self._auto_launch_if_ready)
 
     def _auto_launch_if_ready(self) -> None:
         if self._autolaunch_attempted:
             return
         self._autolaunch_attempted = True
-        if self._can_launch:
+        # Never start TraceISO while packages are being installed.
+        if self._can_launch and not self._install_running():
             self._launch_traceiso(auto=True)
+
+    def _set_status(self, text: str, tone: str) -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(
+            f"color: {_STATUS_COLOURS[tone]}; font-weight: 600; font-size: 14px; background: transparent;"
+        )
+
+    def _set_traceiso_status(self, text: str, tone: str = "neutral") -> None:
+        """Show a TraceISO lifecycle status and remember it for re-checks."""
+        self._traceiso_status = text
+        self._set_status(text, tone)
+
+    def _traceiso_ended(self) -> None:
+        """The TraceISO server this window started has exited or timed out.
+
+        It no longer runs (or never became ready), so a status that says it is
+        starting or running is replaced. Any other status (a check in
+        progress, a setup failure) is left as it is.
+        """
+        self._traceiso_status = None
+        if self.status_label.text() in _TRACEISO_LIVE_STATUSES:
+            self._set_status(TRACEISO_STOPPED_STATUS, "neutral")
 
     def _set_busy(self, busy: bool) -> None:
         self.preview_btn.setEnabled(not busy)
-        self.install_btn.setEnabled(not busy)
+        self.install_btn.setEnabled(not busy and not self._check_running())
         self.launch_btn.setEnabled(not busy and self._can_launch)
         self.close_btn.setEnabled(not busy)
 
@@ -389,15 +604,37 @@ class LauncherWindow(QtWidgets.QWidget):
         self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
 
     def _open_url(self, url: str) -> bool:
-        if QtGui.QDesktopServices.openUrl(QtCore.QUrl(url)):
-            return True
-        if webbrowser.open(url, new=2):
-            return True
+        """Ask the system to open *url*; False when no way of asking worked.
+
+        True means the request was accepted, not that a browser window is
+        known to be showing the page. Never raises: it runs in a timer slot.
+        """
         try:
-            subprocess.Popen(["cmd", "/c", "start", "", url], cwd=str(APP_ROOT))
-            return True
+            if QtGui.QDesktopServices.openUrl(QtCore.QUrl(url)):
+                return True
         except Exception:
+            pass
+        try:
+            if webbrowser.open(url, new=2):
+                return True
+        except Exception:
+            pass
+        if sys.platform != "win32":
             return False
+        # Last resort. Starting cmd.exe is not success: "start" sets a
+        # non-zero exit code when Windows cannot hand the URL to a program.
+        try:
+            proc = subprocess.run(
+                ["cmd", "/c", "start", "", url],
+                cwd=str(APP_ROOT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=BROWSER_START_TIMEOUT_S,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0
 
     def _open_last_url(self) -> None:
         if not self._last_url:
@@ -434,41 +671,73 @@ class LauncherWindow(QtWidgets.QWidget):
         self._start_worker(preview_only=True, repair_runtime=False)
 
     def _install_or_update(self) -> None:
+        # TraceISO runs from this same venv; installing under it can break the
+        # running session.
+        if "TraceISO" in self._live_owned_titles():
+            QtWidgets.QMessageBox.warning(self, "Install Dependencies", INSTALL_REFUSED_MESSAGE)
+            return
+        if self._check_running():
+            QtWidgets.QMessageBox.information(self, "Install Dependencies", CHECK_BUSY_INSTALL_MESSAGE)
+            return
+        repair_runtime = self._runtime_error is not None
         confirm = QtWidgets.QMessageBox.question(
             self,
             "Install Dependencies",
-            "Proceed with dependency installation/update now?",
+            install_prompt_text(repair_runtime),
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.Yes,
+            QtWidgets.QMessageBox.No,
         )
         if confirm != QtWidgets.QMessageBox.Yes:
+            return
+        # Events kept running while the question was open: check again.
+        if "TraceISO" in self._live_owned_titles():
+            QtWidgets.QMessageBox.warning(self, "Install Dependencies", INSTALL_REFUSED_MESSAGE)
+            return
+        if self._check_running():
+            QtWidgets.QMessageBox.information(self, "Install Dependencies", CHECK_BUSY_INSTALL_MESSAGE)
             return
 
         self._append_log("")
         self._append_log("[Setup] Installing/updating dependencies...")
-        self._start_worker(preview_only=False, repair_runtime=self._runtime_error is not None)
+        self._start_worker(preview_only=False, repair_runtime=repair_runtime)
 
     def _on_worker_done(self, ok: bool, message: str) -> None:
+        preview_only = bool(getattr(self.worker, "preview_only", False))
         self._append_log(f"[Setup] {message}")
         self._set_busy(False)
         self._refresh_state()
-        if ok:
+        if ok or preview_only:
+            # A preview changes nothing, so a failed one leaves the runtime as
+            # it was: check it again rather than leave "checking runtime...".
             self._start_runtime_health_check()
+        else:
+            # Launch stays disabled (_refresh_state); the health check is not
+            # started, so the status must say what happened.
+            self.status_label.setText(SETUP_FAILED_STATUS)
+            self.status_label.setStyleSheet("color: #c2410c; font-weight: 600; font-size: 14px; background: transparent;")
         if not ok:
             QtWidgets.QMessageBox.warning(self, "TraceISO Setup", message)
         else:
             QtWidgets.QMessageBox.information(self, "TraceISO Setup", message)
 
     def _launch_traceiso(self, auto: bool = False) -> None:
+        if self._install_running():
+            if not auto:
+                QtWidgets.QMessageBox.warning(self, "Launch TraceISO", LAUNCH_DURING_INSTALL_MESSAGE)
+            return
         if not self._can_launch:
             QtWidgets.QMessageBox.warning(
                 self,
                 "TraceISO Setup Required",
-                "Dependencies/runtime are not ready. Install/update first.",
+                f"The installation is not ready. Select {self.install_btn.text()} first.",
             )
             return
 
-        port = _find_free_port()
+        try:
+            port = _find_free_port()
+        except (RuntimeError, OSError) as exc:
+            QtWidgets.QMessageBox.critical(self, "Launch Failed", f"Could not launch TraceISO:\n{exc}")
+            return
         import uuid
         token = 'traceiso-' + uuid.uuid4().hex
         cmd = [str(self.python_exe), "-m", "streamlit", "run", "TraceISO.py", "--server.port", str(port),
@@ -493,6 +762,9 @@ class LauncherWindow(QtWidgets.QWidget):
         child = OwnedLaunch(command, cwd=str(APP_ROOT), health_url=url+'/_stcore/health' if url else None)
         launches.append((title, child))
         self._append_log(f'{title} runtime log: {child.log_path}')
+        if url:
+            # Only the TraceISO server has an address; other tools leave the status alone (LA1).
+            self._set_traceiso_status(STARTING_STATUS)
         timer = QtCore.QTimer(self)
         child.timer = timer
         is_ready = False
@@ -501,8 +773,15 @@ class LauncherWindow(QtWidgets.QWidget):
             if child.process.poll() is not None:
                 code = child.process.returncode
                 timer.stop(); child.close()
+                if url and self._last_url == url:
+                    # The address died with its server; do not offer to reopen it (H4).
+                    self._last_url = None
+                    self.open_browser_btn.setEnabled(False)
+                    self._append_log(f'{title} stopped; its browser address is no longer available.')
+                if url:
+                    self._traceiso_ended()
                 if code or not is_ready:
-                    QtWidgets.QMessageBox.warning(self, 'Launch Failed', f'{title} exited ({code}).\nLog: {child.log_path}')
+                    QtWidgets.QMessageBox.warning(self, *exit_alert(title, code, is_ready, child.log_path))
                 return
             if not is_ready and child.ready():
                 is_ready = True
@@ -510,14 +789,58 @@ class LauncherWindow(QtWidgets.QWidget):
                 if url:
                     self._last_url = url
                     self.open_browser_btn.setEnabled(True)
-                    self._open_url(url)
+                    if self._open_url(url):
+                        self._append_log(f'Asked the browser to open {url}.')
+                        self._set_traceiso_status(RUNNING_STATUS, "ok")
+                    else:
+                        self._append_log(f'Could not open the browser at {url}.')
+                        self._set_traceiso_status(BROWSER_OPEN_FAILED_STATUS, "warn")
             if not is_ready and time.monotonic()-child.started > 60:
                 timer.stop(); child.close()
+                if url:
+                    self._traceiso_ended()
                 QtWidgets.QMessageBox.warning(self, 'Launch Failed', f'{title} readiness timed out; child stopped.\nLog: {child.log_path}')
         timer.timeout.connect(poll)
         timer.start(250)
 
+    def _live_owned_titles(self) -> List[str]:
+        """Titles of the tools this window started that are still running."""
+        titles: List[str] = []
+        for title, child in getattr(self, '_owned_launches', []):
+            if not child.closed and child.process.poll() is None and title not in titles:
+                titles.append(title)
+        return titles
+
+    def _confirm_stop_and_exit(self, titles: List[str]) -> bool:
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Close TraceISO Launcher")
+        box.setText(close_prompt_text(titles))
+        stop_btn = box.addButton("Stop and exit", QtWidgets.QMessageBox.DestructiveRole)
+        cancel_btn = box.addButton(QtWidgets.QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec_()
+        return box.clickedButton() is stop_btn
+
     def closeEvent(self, event):
+        # The Close button calls self.close(), so it and the title-bar X both
+        # come here.
+        if self.worker is not None and self.worker.isRunning():
+            # Destroying the QThread while pip works can leave a broken venv.
+            QtWidgets.QMessageBox.warning(self, "Installation in progress", INSTALL_BUSY_MESSAGE)
+            event.ignore()
+            return
+        if self._check_running():
+            # Destroying a running QThread aborts the process. The check only
+            # reads and takes seconds, so ask the user to close again.
+            QtWidgets.QMessageBox.information(self, "Checking installation", CHECK_BUSY_CLOSE_MESSAGE)
+            event.ignore()
+            return
+        live = self._live_owned_titles()
+        if live and not self._confirm_stop_and_exit(live):
+            event.ignore()
+            return
         for title, child in getattr(self, '_owned_launches', []):
             child.timer.stop()
             child.close()

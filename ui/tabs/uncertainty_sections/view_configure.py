@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import UncertaintyConfig
+from ui.components.workspace_ui import render_status_chip
 from ui.tabs.uncertainty_sections import config_controls
 from ui.tabs.uncertainty_sections import per_sample_contributors
 from ui.tabs.uncertainty_sections import shared_ui
@@ -16,6 +17,20 @@ from ui.tabs.uncertainty_sections.ui_context import (
 
 _CONFIGURE_PANES = ("Budget settings", "Profiles & applicability")
 _CONFIGURE_PANE_KEY = "uncertainty_configure_pane"
+
+# UN4 (UI/UX plan 2, OD12 wording): status labels tell immediate settings from
+# staged table edits. Streamlit sends a form's edits only when it is
+# submitted, so a staged label cannot count pending edits; it names the button
+# that applies them instead.
+IMMEDIATE_STATUS = "Applies immediately · Review updated uncertainties before export."
+
+
+def staged_status(apply_button: str) -> str:
+    return f"Staged · Table edits stay pending until you select {apply_button}"
+
+
+APPLICABILITY_STAGED_STATUS = staged_status("Apply changes")
+SAMPLE_VALUES_STAGED_STATUS = staged_status("Apply contributor values")
 
 
 def render_configure_view(
@@ -42,10 +57,7 @@ def render_configure_view(
     )
 
     if pane == "Budget settings":
-        st.caption(
-            "Changes to budget settings apply immediately. Review Results & Statistics "
-            "again when uncertainty settings change, then continue to Export."
-        )
+        render_status_chip(IMMEDIATE_STATUS, tone="neutral")
         updated = config_controls._render_config_panel(
             u_config,
             ui_context=context,
@@ -56,6 +68,7 @@ def render_configure_view(
             state.uncertainty_config = updated
             u_config = updated
         if context.ui_kind in {"sr_internal", "pb_tl"}:
+            render_status_chip(SAMPLE_VALUES_STAGED_STATUS, tone="warning")
             per_sample_contributors.render_sr_sample_value_matrix(
                 samples,
                 qc_bias_enabled=bool(
@@ -89,10 +102,7 @@ def render_configure_view(
         selected_ratio=selected_ratio,
         samples=samples,
     )
-    st.caption(
-        "Profile and per-sample applicability edits are staged. Use the Apply "
-        "controls below to make them available to Budget review and Diagnostics."
-    )
+    render_status_chip(APPLICABILITY_STAGED_STATUS, tone="warning")
 
     custom_library = state.custom_contributor_library or {}
     custom_for_element = custom_library.get(context.element_symbol, [])
@@ -109,6 +119,7 @@ def render_configure_view(
         include_standards=context.ui_kind == "sr_internal",
     )
     if context.ui_kind in {"sr_internal", "pb_tl"}:
+        render_status_chip(SAMPLE_VALUES_STAGED_STATUS, tone="warning")
         per_sample_contributors.render_sr_sample_value_matrix(
             samples,
             qc_bias_enabled=bool(

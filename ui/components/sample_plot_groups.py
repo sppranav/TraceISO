@@ -31,8 +31,8 @@ def render_sample_plot_groups(samples, *, session_id=None):
     sample_ids = list(labels)
     with st.expander("Sample groups and appearance", expanded=False):
         st.caption(
-            "Groups apply only to the Grouped Samples Plot (ratio and delta), "
-            "including its enlarged export view. Each measurement belongs to at most "
+            "Groups apply only to the Grouped Samples Plot (ratio and delta). "
+            "Each measurement belongs to at most "
             "one group. Colours also apply to error bars; calculations are unchanged. "
             "Groups are retained while this session is open."
         )

@@ -12,7 +12,6 @@ from config.constants import (
     SR_REFINEMENT_STABILITY_WARNING_REL,
 )
 from config.reference_materials import (
-    get_crm_ratios,
     get_internal_normalization,
     get_masses_for_isotopes,
     get_natural_ratio,
@@ -20,11 +19,14 @@ from config.reference_materials import (
     require_natural_ratio,
 )
 from domain.corrections.blank import BLANK_CHANNEL_WEIGHTS_KEY
+from domain.certified_reference import resolve_certified_values
 from domain.output_scale import (
     DRIFT_OUTPUT_FACTORS_KEY,
     SR_ANCHOR_RATIO_NAME_KEY,
 )
-from domain.models import CycleData, Sample, ProcessingResult, UncertaintyBudget
+from domain.models import (
+    CycleData, Sample, ProcessingResult, UncertaintyBudget, exclusion_cycle_count,
+)
 from domain.elements.base import CertifiedValue, DataLayer, ElementConfig, MonitorSpec
 from domain.elements.crm_utils import resolve_optional_certified_value
 from domain.elements.sr import SR_CORRECTION_ROLES
@@ -85,6 +87,11 @@ from domain.uncertainty.eligibility import (
     uses_generic_internal_normalization,
 )
 from domain.layer_status import intrinsic_restorable_mask
+from domain.pb_tl_normalization_reference import (
+    canonical_pb_tl_ratio_name,
+    PbTlNormalizationError,
+    resolve_pb_tl_normalization_reference,
+)
 from config.settings import UncertaintyConfig, is_russell_law_normalization_engine
 
 
@@ -236,6 +243,7 @@ class ProcessingPipeline:
         normalization_value = self._resolve_normalization_value(
             settings, certified_values,
         )
+        self._refuse_unresolved_pb_tl_reference(settings, active, normalization_value)
 
 
         if "blank" in self.element.correction_steps:
@@ -298,14 +306,7 @@ class ProcessingPipeline:
             if self.element.symbol == "Pb" and settings.apply_mass_bias_correction and has_norm_ratio:
                 # Only route to Pb-Tl correction if the normalization isotopes
                 # are actually present in the loaded sample data.
-                norm_num_iso, norm_den_iso, _, _ = self._resolve_normalization_pair(settings)
-                norm_isotopes_present = any(
-                    (not s.is_blank)
-                    and norm_num_iso in (s.corrected_intensities or s.intensities)
-                    and norm_den_iso in (s.corrected_intensities or s.intensities)
-                    for s in active
-                )
-                if norm_isotopes_present:
+                if self._pb_tl_route_applies(settings, active):
                     active = self._pb_tl_correction(
                         active,
                         settings,
@@ -316,6 +317,7 @@ class ProcessingPipeline:
                     iif_applied = True
                     pb_tl_applied = True
                 else:
+                    norm_num_iso, norm_den_iso, _, _ = self._resolve_normalization_pair(settings)
                     warnings.append(
                         f"Pb-Tl correction requested but normalization isotopes "
                         f"{norm_num_iso}/{norm_den_iso} are absent from all samples. "
@@ -571,9 +573,13 @@ class ProcessingPipeline:
                 sample.metadata.pop(ORIGINAL_MASKS_METADATA_KEY, None)
                 continue
 
+            # Not n_cycles: a ratio-only run has n_cycles == 0, which would
+            # freeze its manual exclusions into the snapshot and make them
+            # impossible to clear without reprocessing.
+            n_exclusion_cycles = exclusion_cycle_count(sample)
             indices = [
                 cycle - 1 for cycle in excluded_cycles
-                if 1 <= cycle <= sample.n_cycles
+                if 1 <= cycle <= n_exclusion_cycles
             ]
             snapshot: Dict[str, Dict[str, np.ndarray]] = {}
             for label in MASK_SNAPSHOT_LAYERS:
@@ -672,33 +678,30 @@ class ProcessingPipeline:
     def _resolve_certified_values(
         self, settings: ProcessingConfig,
     ) -> Dict[str, CertifiedValue]:
-        """Resolve certified values from the selected CRM."""
-        crm_name = settings.reference_material or self.element.reference_material
-        merged: Dict[str, CertifiedValue] = {} if settings.reference_material else {
-            normalize_ratio_name(ratio_name): value
-            for ratio_name, value in self.element.certified_values.items()
-        }
-
-        if crm_name:
-            crm_ratios = get_crm_ratios(self.element.symbol, crm_name)
-            if settings.reference_material and not crm_ratios:
-                raise ValueError(f"Selected CRM {crm_name!r} cannot be resolved for {self.element.symbol}.")
-            for ratio_name, (value, uncertainty, k) in crm_ratios.items():
-                merged[normalize_ratio_name(ratio_name)] = CertifiedValue(
-                    value=value,
-                    uncertainty=uncertainty,
-                    k=k,
-                    source=crm_name,
-                )
-
-        return merged
+        """Resolve certified values from the selected CRM (shared with runtime delta)."""
+        return resolve_certified_values(self.element, settings.reference_material)
 
     def _resolve_normalization_value(
         self,
         settings: ProcessingConfig,
         _certified_values: Dict[str, CertifiedValue],
     ) -> Optional[float]:
-        """Resolve normalization ratio value for mass-bias corrections."""
+        """Resolve normalization ratio value for mass-bias corrections.
+
+        Pb resolves through the shared Tl reference: ``None`` when the pair has
+        no accepted value of its own, never the value of another pair. The
+        Pb–Tl route then refuses to run (see ``_refuse_unresolved_pb_tl_reference``).
+        """
+        if self.element.symbol == "Pb":
+            try:
+                return resolve_pb_tl_normalization_reference(
+                    self.element,
+                    settings.normalization_ratio_override,
+                    settings.normalization_value_override,
+                ).value
+            except PbTlNormalizationError:
+                return None
+
         if settings.normalization_value_override is not None:
             return settings.normalization_value_override
 
@@ -728,6 +731,48 @@ class ProcessingPipeline:
 
         return self.element.normalization_value
 
+    def _pb_tl_route_applies(
+        self,
+        settings: ProcessingConfig,
+        samples: List[Sample],
+    ) -> bool:
+        """Whether the Pb branch of ``process`` takes the Pb–Tl route.
+
+        Mass-bias correction requested, a Tl pair configured, and both Tl
+        channels present in at least one non-blank measurement. The refusal
+        below uses the same test, so the two cannot disagree.
+        """
+        if self.element.symbol != "Pb" or not settings.apply_mass_bias_correction:
+            return False
+        if not (settings.normalization_ratio_override or self.element.normalization_ratio):
+            return False
+        norm_num_iso, norm_den_iso, _, _ = self._resolve_normalization_pair(settings)
+        return any(
+            (not s.is_blank)
+            and norm_num_iso in (s.corrected_intensities or s.intensities)
+            and norm_den_iso in (s.corrected_intensities or s.intensities)
+            for s in samples
+        )
+
+    def _refuse_unresolved_pb_tl_reference(
+        self,
+        settings: ProcessingConfig,
+        samples: List[Sample],
+        normalization_value: Optional[float],
+    ) -> None:
+        """Refuse a Pb–Tl run whose Tl pair or accepted value cannot be resolved.
+
+        Runs before any correction, so a refused session produces no result at
+        all. Raises :class:`PbTlNormalizationError` with the resolver's reason.
+        """
+        if normalization_value is not None or not self._pb_tl_route_applies(settings, samples):
+            return
+        resolve_pb_tl_normalization_reference(
+            self.element,
+            settings.normalization_ratio_override,
+            settings.normalization_value_override,
+        )
+
     def _resolve_normalization_ratio_name(
         self,
         settings: ProcessingConfig,
@@ -742,7 +787,12 @@ class ProcessingPipeline:
         ratio_name = settings.normalization_ratio_override or self.element.normalization_ratio
         if ratio_name is None:
             return None
-        normalized = normalize_ratio_name(ratio_name)
+        if self.element.symbol == "Pb":
+            # One spelling per Tl pair, so mass and channel lookups agree with
+            # the shared Tl reference resolver for any accepted spelling.
+            normalized = canonical_pb_tl_ratio_name(ratio_name)
+        else:
+            normalized = normalize_ratio_name(ratio_name)
         require_supported_sr_normalization_ratio(self.element, normalized)
         return normalized if normalized else None
 

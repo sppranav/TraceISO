@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
-import pandas as pd
 import streamlit as st
 
 from config.contributor_names import (
@@ -23,6 +22,7 @@ from domain.uncertainty.contributors import (
     SampleContributorApplicability,
     freeze_profile,
 )
+from ui.components.data_table import DataColumn, render_table
 
 
 def profile_options(profiles: Mapping[str, ContributorProfile]) -> list[str]:
@@ -249,6 +249,15 @@ def _checkbox_grid(
     return out_defaults, tuple(sorted(out_custom))
 
 
+#: Columns of the profile library table (C11).
+PROFILE_LIBRARY_COLUMNS = [
+    DataColumn("Profile", "Profile"),
+    DataColumn("Display Name", "Display Name"),
+    DataColumn("Built In", "Built In", fmt=lambda value: "Yes" if value else "No"),
+    DataColumn("Description", "Description", wrap=True),
+]
+
+
 def render_profile_manager(
     *,
     profiles: Mapping[str, ContributorProfile],
@@ -273,7 +282,7 @@ def render_profile_manager(
             }
             for name in options
         ]
-        st.dataframe(pd.DataFrame(library_rows), hide_index=True, width="stretch")
+        render_table(PROFILE_LIBRARY_COLUMNS, library_rows, key="profile_library_table")
 
         st.caption("Create from sample")
         eligible = [

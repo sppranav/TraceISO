@@ -8,7 +8,8 @@ import pandas as pd
 import streamlit as st
 
 from domain.models import Sample
-from ui.navigation import SESSION_KEY_LAST_EDITED_SAMPLE_NAME, SESSION_KEY_SAMPLE_SEARCH_FILTER
+from ui.components.qc_panel import STANDARDS_POOLED_CAPTION
+from ui.navigation import SESSION_KEY_INSPECTOR_EDIT_HANDOFF, SESSION_KEY_SAMPLE_SEARCH_FILTER
 from ui.state import get_state
 
 
@@ -196,7 +197,7 @@ def render_sample_editor(
             width="small",
         ),
         "Cycles": st.column_config.NumberColumn(
-            "Cycles",
+            "Recorded cycles",
             disabled=True,
             width="small",
         ),
@@ -216,6 +217,9 @@ def render_sample_editor(
         num_rows="fixed",
         **editor_kwargs,
     )
+    # The pooling rule matters where runs are typed, not only in QC
+    # (UI/UX plan 2 QC2); the same constant as the QC dashboard.
+    st.caption(STANDARDS_POOLED_CAPTION)
 
     effective_display = _merge_widget_edits(edited_df, st.session_state.get(editor_key))
     effective_display = _normalize_editor_dataframe(effective_display)
@@ -249,7 +253,6 @@ def _apply_pending(
 ) -> Tuple[List[Sample], bool]:
     """Apply a pending {row_key: (type, excluded)} map to the samples list."""
     changed = False
-    last_edited_sample_name = None
     updated_samples: List[Sample] = []
 
     for idx, sample in enumerate(samples):
@@ -269,36 +272,143 @@ def _apply_pending(
             updated.metadata["excluded"] = new_excluded
             updated_samples.append(updated)
             changed = True
-            last_edited_sample_name = sample.name
         else:
             updated_samples.append(sample)
-
-    if last_edited_sample_name:
-        st.session_state[SESSION_KEY_LAST_EDITED_SAMPLE_NAME] = last_edited_sample_name
 
     return updated_samples, changed
 
 
+def record_inspector_handoff(
+    previous: List[Sample],
+    committed: List[Sample],
+) -> None:
+    """Point the Sample Inspector at the last run changed by a committed edit.
+
+    Called only after the classification edit has been committed, so reading
+    or discarding a submitted form never creates a hand-off. The run is
+    identified by its observation ID; the name is kept for the message only.
+    Changed runs are the ones ``_apply_pending`` replaced with a copy.
+    """
+    changed = [
+        new for old, new in zip(previous, committed)
+        if new is not old
+    ]
+    if not changed:
+        return
+    target = changed[-1]
+    st.session_state[SESSION_KEY_INSPECTOR_EDIT_HANDOFF] = {
+        "observation_id": str(target.observation_id),
+        "name": str(target.name),
+    }
+
+
+def count_classification_changes(
+    previous: List[Sample],
+    updated: List[Sample],
+) -> int:
+    """Count runs whose type or Include setting differs between two lists.
+
+    Batch and search actions return the original object for a run they leave
+    alone, but this compares values so a copy with identical settings still
+    counts as unchanged.
+    """
+    return sum(
+        1
+        for old, new in zip(previous, updated)
+        if old.sample_type != new.sample_type
+        or bool(old.metadata.get("excluded", False))
+        != bool(new.metadata.get("excluded", False))
+    )
+
+
+def describe_type_transitions(
+    previous: List[Sample],
+    updated: List[Sample],
+) -> str:
+    """Summarise type changes as "41 SMP → STD · 85 BLK → STD (126 runs)".
+
+    Only runs whose type differs are counted; transitions are listed in order
+    of first appearance.
+    """
+    counts: Dict[Tuple[str, str], int] = {}
+    for old, new in zip(previous, updated):
+        old_type = old.sample_type.upper()
+        new_type = new.sample_type.upper()
+        if old_type != new_type:
+            counts[(old_type, new_type)] = counts.get((old_type, new_type), 0) + 1
+    total = sum(counts.values())
+    if not total:
+        return ""
+    parts = " · ".join(f"{n} {old} → {new}" for (old, new), n in counts.items())
+    noun = "run" if total == 1 else "runs"
+    return f"{parts} ({total} {noun})"
+
+
+def count_restore_changes(
+    previous: List[Sample],
+    restored: List[Sample],
+) -> Tuple[int, int, int]:
+    """Count what a restore changes: (type changes, included again, excluded again)."""
+    n_type = n_included = n_excluded = 0
+    for old, new in zip(previous, restored):
+        if old.sample_type.upper() != new.sample_type.upper():
+            n_type += 1
+        old_excluded = bool(old.metadata.get("excluded", False))
+        new_excluded = bool(new.metadata.get("excluded", False))
+        if old_excluded and not new_excluded:
+            n_included += 1
+        elif new_excluded and not old_excluded:
+            n_excluded += 1
+    return n_type, n_included, n_excluded
+
+
+def _name_matches(sample: Sample, term_lower: str) -> bool:
+    return bool(term_lower) and term_lower in sample.name.lower()
+
+
+def count_name_matches(samples: List[Sample], search_term: str) -> int:
+    """Number of samples whose name contains the trimmed term (0 for a blank term)."""
+    term_lower = (search_term or "").strip().lower()
+    return sum(1 for s in samples if _name_matches(s, term_lower))
+
+
 def render_batch_type_buttons() -> str | None:
-    """Render batch type assignment buttons."""
+    """Render batch type assignment buttons.
+
+    Restore sits on its own row at its natural width: in the half-width
+    Classify card a fourth equal column (or a double-weight one at 940 px)
+    is narrower than its label, which was cut to "Restore classificati…"
+    (UI/UX check V1.1).
+    """
     st.caption("Batch assign type to all samples:")
 
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3 = st.columns(3)
 
+    # Every button is drawn before returning: a click only stages the action,
+    # so the run continues and the row must stay complete.
+    clicked: str | None = None
     with col1:
         if st.button("All STD", width="stretch", key="batch_std"):
-            return "STD"
+            clicked = "STD"
     with col2:
         if st.button("All SMP", width="stretch", key="batch_smp"):
-            return "SMP"
+            clicked = "SMP"
     with col3:
         if st.button("All BLK", width="stretch", key="batch_blk"):
-            return "BLK"
-    with col4:
-        if st.button("Reset", width="stretch", key="batch_reset"):
-            return "RESET"
+            clicked = "BLK"
+    if st.button(
+        "Restore classifications and inclusion",
+        width="content",
+        key="batch_reset",
+        help=(
+            "Restores each sample's type and Include setting as loaded "
+            "from the file. Measurements you excluded are included again. "
+            "You confirm before anything changes."
+        ),
+    ):
+        clicked = "RESET"
 
-    return None
+    return clicked
 
 
 def apply_batch_type(samples: List[Sample], new_type: str) -> List[Sample]:
@@ -349,42 +459,45 @@ def render_search_assign(
             label_visibility="collapsed",
         )
 
-    if search_term:
-        term_lower = search_term.strip().lower()
-        matches = [
-            s for s in samples
-            if term_lower in s.name.lower()
-        ]
+    # Trim first: a filter of spaces is no filter, and must not offer to
+    # reassign every sample in the session.
+    term = (search_term or "").strip()
+    if term:
+        n_matches = count_name_matches(samples, term)
         with col_count:
             st.markdown(
-                f"<span style='color:#4ec9b0; line-height:2.4'>" 
-                f"{len(matches)}/{len(samples)} match</span>",
+                f"<span style='color:#4ec9b0; line-height:2.4'>"
+                f"{n_matches}/{len(samples)} match</span>",
                 unsafe_allow_html=True,
             )
 
-        if matches:
+        if n_matches:
+            # All three are drawn before returning (see render_batch_type_buttons).
+            clicked: str | None = None
             c1, c2, c3 = st.columns(3)
             with c1:
                 if st.button(
-                    f"Set {len(matches)} → STD",
+                    f"Set {n_matches} → STD",
                     key="search_assign_std",
                     width="stretch",
                 ):
-                    return search_term, "STD"
+                    clicked = "STD"
             with c2:
                 if st.button(
-                    f"Set {len(matches)} → SMP",
+                    f"Set {n_matches} → SMP",
                     key="search_assign_smp",
                     width="stretch",
                 ):
-                    return search_term, "SMP"
+                    clicked = "SMP"
             with c3:
                 if st.button(
-                    f"Set {len(matches)} → BLK",
+                    f"Set {n_matches} → BLK",
                     key="search_assign_blk",
                     width="stretch",
                 ):
-                    return search_term, "BLK"
+                    clicked = "BLK"
+            if clicked:
+                return term, clicked
 
     return None, None
 
@@ -394,11 +507,14 @@ def apply_filtered_type(
     search_term: str,
     new_type: str,
 ) -> List[Sample]:
-    """Apply a type only to samples whose name matches *search_term*."""
-    term_lower = search_term.strip().lower()
+    """Apply a type only to samples whose name contains the trimmed term.
+
+    A blank term matches nothing.
+    """
+    term_lower = (search_term or "").strip().lower()
     updated = []
     for sample in samples:
-        if term_lower in sample.name.lower():
+        if _name_matches(sample, term_lower):
             new_sample = sample.copy()
             new_sample.sample_type = new_type
             updated.append(new_sample)

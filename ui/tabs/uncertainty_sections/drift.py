@@ -11,6 +11,8 @@ import streamlit as st
 
 from config.settings import UncertaintyConfig
 from domain.models import ReprodResult
+from file_io.sanitize import format_isotope_label
+from ui.components.data_table import DataColumn, render_table
 from ui.formatting import format_uncertainty
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
@@ -21,6 +23,8 @@ from ui.tabs.uncertainty_sections.repeatability import (
     _render_std_include_table,
 )
 from ui.config_plotly import (
+    chart_export_name,
+    session_export_stem,
     get_plotly_config,
     PLOTLY_AXIS_TITLE_FONT_SIZE,
     PLOTLY_BASE_FONT_SIZE,
@@ -113,16 +117,20 @@ def _render_drift_section(
         st.plotly_chart(
             _build_drift_standard_figure(reprod, ratio_name),
             width="stretch",
-            config=get_plotly_config(),
+            config=get_plotly_config(
+                chart_export_name(session_export_stem(), ratio_name, "K5StandardSequence")
+            ),
         )
         st.plotly_chart(
             _build_drift_figure(reprod, ratio_name),
             width="stretch",
-            config=get_plotly_config(),
+            config=get_plotly_config(
+                chart_export_name(session_export_stem(), ratio_name, "K5ConsecutiveDrift")
+            ),
         )
         st.caption(
             "Only consecutive included standards within the same segment contribute. "
-            "The orange guides show +/- mean(|Delta|); k5 = mean(|Delta|) / 2."
+            "The orange guides show ±mean(|Δ|); $\\kappa_5$ = mean(|Δ|) / 2."
         )
 
     prev_excluded = list(u_config.excluded_standards)
@@ -131,6 +139,7 @@ def _render_drift_section(
         u_config,
         key_prefix="drift",
         expander_label="Standard Include/Exclude",
+        ratio_name=ratio_name,
     )
     if sorted(u_config.excluded_standards) != sorted(prev_excluded):
         state.uncertainty_config = u_config
@@ -158,8 +167,7 @@ def _render_drift_section(
         _render_drift_equation_block(u_config)
 
     with st.expander("Per-Standard Detail", expanded=False):
-        per_standard_df = _build_drift_per_standard_dataframe(reprod)
-        st.dataframe(per_standard_df, width="stretch", hide_index=True)
+        _render_drift_per_standard_table(reprod, ratio_name)
 
     with st.expander("Segment Details & Break Controls", expanded=False):
         _render_drift_segment_details(reprod)
@@ -179,6 +187,18 @@ def _render_drift_section(
             )
 
     return u_config
+
+
+def _render_drift_per_standard_table(reprod: ReprodResult, ratio_name: str) -> None:
+    """Per-standard drift table (C8). The consecutive differences are in no
+    Export file, hence the CSV download (owner decision 2026-12-17)."""
+    per_standard_df = _build_drift_per_standard_dataframe(reprod)
+    render_table(
+        drift_per_standard_columns(ratio_name),
+        per_standard_df.to_dict("records"),
+        key="drift_per_standard_table",
+        csv_name=f"drift_per_standard_{ratio_name.replace('/', '_')}.csv",
+    )
 
 
 def _render_drift_equation_block(u_config: UncertaintyConfig) -> None:
@@ -268,6 +288,21 @@ def _build_drift_detail_dataframe(
     }
 
 
+def drift_per_standard_columns(ratio_name: str) -> list[DataColumn]:
+    """Display names and formats for the per-standard drift table (C8)."""
+    return [
+        DataColumn("Standard", "Standard"),
+        DataColumn("Position", "Position", kind="count", raw_csv=True),
+        DataColumn("Segment", "Segment", kind="count"),
+        DataColumn("Mean", format_isotope_label(ratio_name), kind="ratio", csv_header="Mean"),
+        DataColumn("Included", "Included", kind="yes_no", raw_csv=True),
+        DataColumn("Next included standard", "Next included standard"),
+        DataColumn("Δ drift (‰)", "Δ drift (‰)", kind="difference"),
+        DataColumn("|Δ| (‰)", "|Δ| (‰)", kind="working"),
+        DataColumn("Pair status", "Pair status"),
+    ]
+
+
 def _build_drift_per_standard_dataframe(reprod: ReprodResult) -> pd.DataFrame:
     """Return one auditable row per standard and its outgoing pair state."""
     included_indices = [
@@ -286,7 +321,7 @@ def _build_drift_per_standard_dataframe(reprod: ReprodResult) -> pd.DataFrame:
             "Segment": segment,
             "Mean": float(reprod.std_means[idx]),
             "Included": included,
-            "Next included standard": "—",
+            "Next included standard": "-",
             "Δ drift (‰)": np.nan,
             "|Δ| (‰)": np.nan,
             "Pair status": "excluded standard" if not included else "final included standard",
@@ -357,9 +392,11 @@ def _render_drift_segment_details(reprod: ReprodResult) -> None:
             st.caption(f"{included_count} included standards")
             st.caption(f"{len(segment_rows)} eligible pairs")
             st.metric("Mean |Δ|", f"{mean_abs:.4g} ‰" if mean_abs else "—")
-            st.caption(f"k5 = {mean_abs / 2.0:.4g} ‰" if mean_abs else "k5 = —")
+            st.caption(
+                f"$\\kappa_5$ = {mean_abs / 2.0:.4g} ‰" if mean_abs else "$\\kappa_5$ = —"
+            )
     if len(segments) > 1:
-        st.caption("The reported global k5 is pair-weighted across all segments.")
+        st.caption("The reported global $\\kappa_5$ is pair-weighted across all segments.")
 
 
 _DRIFT_DETAIL_COLUMN_CONFIG = {
@@ -438,7 +475,7 @@ def _build_drift_standard_figure(
         title="Standard Sequence Used for k5",
         xaxis_title="Run number",
         yaxis_title=format_name(ratio_name),
-        height=320,
+        height=460,
         margin=dict(l=80, r=20, t=60, b=60),
         legend=dict(
             orientation="h",
@@ -481,7 +518,7 @@ def _build_drift_figure(
     if detail_df.empty:
         fig.update_layout(
             title="Consecutive Standard Drift",
-            height=320,
+            height=340,
             margin=dict(l=80, r=20, t=60, b=60),
         )
         theme.apply_to_figure(fig, profile="timeseries")
@@ -527,7 +564,7 @@ def _build_drift_figure(
         title="Consecutive Standard Drift (k5)",
         xaxis_title="Standard-pair midpoint (run number)",
         yaxis_title="Δ drift (‰)",
-        height=320,
+        height=340,
         margin=dict(l=80, r=20, t=60, b=60),
         legend=dict(
             orientation="h",

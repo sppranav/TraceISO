@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterable, Mapping, Optional
 
+import numpy as np
 import streamlit as st
 
 from config.contributor_names import (
@@ -25,7 +26,7 @@ from config.contributor_names import (
 from domain.models import Sample
 from domain.uncertainty.sr_sample_values import SR_SAMPLE_VALUES_KEY
 from ui.invalidation import on_masks_changed
-from ui.utils import get_sample_state_key
+from ui.utils import get_sample_state_key, sample_cycle_count
 
 
 def _sample_key(sample: Sample) -> tuple:
@@ -43,8 +44,10 @@ def _apply_exclusions_to_sample(sample: Sample, excluded_cycles: list) -> None:
     excluded_cycles : list[int]
         1-based cycle numbers to exclude.
     """
-    # Convert 1-based cycle numbers to 0-based indices
-    indices = [c - 1 for c in excluded_cycles if 1 <= c <= sample.n_cycles]
+    # Convert 1-based cycle numbers to 0-based indices. The count includes
+    # ratio-only runs, whose exclusions were previously dropped silently.
+    n_cycles = sample_cycle_count(sample)
+    indices = [c - 1 for c in excluded_cycles if 1 <= c <= n_cycles]
 
     if not indices:
         return
@@ -188,6 +191,29 @@ def _save_original_masks(sample: Sample) -> None:
             snapshot[label] = {k: v.mask.copy() for k, v in cd_dict.items()}
 
     sample.metadata["_original_masks"] = snapshot
+
+
+def original_masks_snapshot(sample: Sample) -> Optional[dict]:
+    """The pre-exclusion mask snapshot, or ``None`` when no exclusion is applied."""
+    snapshot = sample.metadata.get("_original_masks")
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def extend_original_mask_snapshot(
+    sample: Sample, layer: str, key: str, unexcluded_mask: Any,
+) -> None:
+    """Record a layer key created after manual exclusions in the restore snapshot.
+
+    The snapshot is taken when the first exclusion is applied. A ratio added
+    later (a custom ratio, for example) is otherwise missing from it, so
+    clearing the exclusion restores every other layer but leaves the new one
+    excluded. *unexcluded_mask* is the new key's mask without the manual
+    exclusions. Does nothing when the sample has no snapshot.
+    """
+    snapshot = original_masks_snapshot(sample)
+    if snapshot is None:
+        return
+    snapshot.setdefault(layer, {})[key] = np.asarray(unexcluded_mask, dtype=bool).copy()
 
 
 def _restore_original_masks(sample: Sample) -> None:

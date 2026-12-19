@@ -45,6 +45,10 @@ _KEY_GLOBAL_CYCLE_RANGE = "global_cycle_range"
 _KEY_SELECTED_RATIOS = "selected_ratios"
 _KEY_ORIGINAL_SAMPLES = "_original_samples"
 _KEY_UNCERTAINTY_CONFIG = "uncertainty_config"
+# The element the kept configs were made for. ``clear()`` keeps the configs but
+# drops ``element_config``; without this the next load could not tell that the
+# kept settings belong to another element (A3 Note 2).
+_KEY_CONFIG_ELEMENT = "config_element_symbol"
 _INIT_SENTINEL = "_traceiso_initialized"
 _DATACLASS_MIGRATION_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any]] = {}
 
@@ -307,11 +311,20 @@ class AppState:
         st.session_state[_KEY_ELEMENT_CONFIG] = value
         if value:
             st.session_state[_KEY_ELEMENT_SYMBOL] = value.symbol
+            st.session_state[_KEY_CONFIG_ELEMENT] = value.symbol
 
     @property
     def element_symbol(self) -> str:
         """Element symbol (e.g., 'Sr', 'Li')."""
         return st.session_state.get(_KEY_ELEMENT_SYMBOL, "")
+
+    @property
+    def config_element_symbol(self) -> Optional[str]:
+        """Element the kept settings were made for; survives ``clear()``.
+
+        None in a fresh session. Set by the ``element_config`` setter.
+        """
+        return st.session_state.get(_KEY_CONFIG_ELEMENT)
 
     @property
     def detected_isotopes(self) -> set:
@@ -689,6 +702,29 @@ class AppState:
             return samples[self.selected_sample_idx]
         return None
 
+    @property
+    def selected_observation_id(self) -> Optional[str]:
+        """Observation ID of the selected run, or ``None``.
+
+        ``selected_sample_idx`` indexes the processed samples while a result
+        exists and the loaded samples otherwise; the two lists can be in a
+        different order. Anything that must find the selected run in the other
+        list goes through this ID, never through the index.
+        """
+        sample = self.selected_sample
+        return str(sample.observation_id) if sample is not None else None
+
+    @property
+    def selected_loaded_sample_idx(self) -> Optional[int]:
+        """Position of the selected run in ``samples`` (the loaded runs), or ``None``."""
+        observation_id = self.selected_observation_id
+        if observation_id is None:
+            return None
+        for index, sample in enumerate(self.samples or []):
+            if str(sample.observation_id) == observation_id:
+                return index
+        return None
+
     def _active_samples(self) -> List["Sample"]:
         """Return processed samples when available, otherwise loaded samples."""
         return self.result.samples if self.has_result else self.samples
@@ -750,6 +786,7 @@ class AppState:
             _KEY_DEV_MODE,
             _KEY_PLOT_CONFIG,
             _KEY_UNCERTAINTY_CONFIG,
+            _KEY_CONFIG_ELEMENT,
             SESSION_KEY_THEME_NAME,
             SESSION_KEY_SUPPRESS_RELOAD,
         }
@@ -771,12 +808,15 @@ class AppState:
         if samples and 0 <= idx < len(samples):
             self.selected_sample_idx = idx
 
-    def select_sample_by_name(self, name: str) -> bool:
-        """Select a sample by name. Returns True if found."""
+    def select_sample_by_observation_id(self, observation_id: str) -> bool:
+        """Select the sample with this observation ID. Returns True if found.
+
+        Names may repeat within a session; the observation ID identifies one run.
+        """
         samples = self.result.samples if self.has_result else self.samples
-        if samples:
+        if samples and observation_id:
             for i, s in enumerate(samples):
-                if s.name == name:
+                if str(s.observation_id) == str(observation_id):
                     self.selected_sample_idx = i
                     return True
         return False
@@ -785,3 +825,50 @@ class AppState:
 def get_state() -> AppState:
     """Get the typed state accessor."""
     return AppState()
+
+
+# The ratio the analyst is reviewing, shared by Results, the Sample Inspector
+# and Uncertainty (UI/UX small defects A2). It is written only when the user
+# picks a ratio in one of those tabs, and each uses it as its default, so a
+# ratio chosen in one tab is the one the next tab opens on. The sections render
+# lazily, so their own selectbox state does not survive navigation. Drift keeps
+# its own ratio: there it is a fit setting.
+REVIEW_RATIO_KEY = "review_ratio"
+
+
+def get_review_ratio() -> Optional[str]:
+    """The ratio last picked in Results, the Inspector or Uncertainty, if any."""
+    value = st.session_state.get(REVIEW_RATIO_KEY)
+    return value if isinstance(value, str) and value else None
+
+
+def remember_review_ratio(widget_key: str) -> None:
+    """``on_change`` callback: store the ratio the user just picked in ``widget_key``."""
+    value = st.session_state.get(widget_key)
+    if isinstance(value, str) and value:
+        st.session_state[REVIEW_RATIO_KEY] = value
+
+
+def forget_review_ratio() -> None:
+    """Drop the review ratio (a new file starts on its primary ratio)."""
+    st.session_state.pop(REVIEW_RATIO_KEY, None)
+
+
+def preferred_ratio_index(
+    widget_key: str,
+    ratio_list: List[str],
+    preferences: List[Optional[str]],
+) -> int:
+    """Index of the first available ratio in ``preferences``, else 0.
+
+    Call before the selectbox ``widget_key`` is created. Its stored value is
+    dropped when it is not in ``ratio_list`` or differs from the preferred
+    ratio, so the widget opens on the returned index: the review ratio chosen
+    in another tab wins over a value this widget kept (owner decision OD1).
+    """
+    preferred = next((r for r in preferences if r and r in ratio_list), None)
+    index = ratio_list.index(preferred) if preferred is not None else 0
+    current = st.session_state.get(widget_key)
+    if current not in ratio_list or (preferred is not None and current != preferred):
+        st.session_state.pop(widget_key, None)
+    return index

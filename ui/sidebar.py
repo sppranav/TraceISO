@@ -13,10 +13,20 @@ import streamlit as st
 from ui.navigation import (
     MAIN_SECTION_KEY,
     MAIN_SECTION_WIDGET_KEY,
+    SESSION_KEY_INSPECTOR_EDIT_HANDOFF,
     SESSION_KEY_THEME_NAME,
+    clear_inspector_edit_handoff,
     is_sticky_widget_key,
 )
 from ui.state import get_state
+from ui.sample_filter import (
+    SEARCH_KEY,
+    filter_samples,
+    normalise_search,
+    sample_type_counts,
+    sidebar_type_codes,
+    type_filter_key,
+)
 from ui.theme import get_theme
 from ui.utils import format_isotope_label, get_active_internal_normalization_ratio
 from config.settings import DisplayConfig, ProcessingConfig, ExportConfig, UncertaintyConfig
@@ -25,6 +35,13 @@ from config.settings import DisplayConfig, ProcessingConfig, ExportConfig, Uncer
 # Redundant colour, symbol, and text encoding for sample navigation. Streamlit
 # colour directives are used for buttons; the exact sample palette is carried
 # by badges, tables, and Plotly traces through the shared theme tokens.
+# Names what the reset restores: the sample edits since the file was loaded,
+# not the file on disk (UI/UX small defect B3). FIRST_TIME_USER_GUIDE.md quotes it.
+RESET_BUTTON_LABEL = "Reset analysis to loaded data"
+SAMPLE_PICKER_KEY = "sample_selectbox_picker"
+# Shown when the run open in the Inspector is hidden by the filter or search.
+SAMPLE_PICKER_HIDDEN_PLACEHOLDER = "Choose a run"
+
 _TYPE_MARKER = {
     "STD": ":orange[◆] STD",
     "SMP": ":blue[●] SMP",
@@ -83,7 +100,7 @@ def _render_file_upload() -> None:
 
     if state.has_data:
         if st.button(
-            "Reset to Original",
+            RESET_BUTTON_LABEL,
             key="btn_reset_to_original",
             width="stretch",
             help="Restore all cycle masks, sample types, and manual exclusions "
@@ -343,6 +360,13 @@ def _render_advanced() -> None:
                     _reload_global_uncertainty_values()
 
 
+_DATA_PREFERENCE_LABELS = {
+    "auto": "Automatic data selection",
+    "raw": "Raw instrument data",
+    "corrected": "Instrument-corrected data",
+}
+
+
 def _handle_file_upload(uploaded_file) -> None:
     """Process an uploaded file."""
     state = get_state()
@@ -377,6 +401,20 @@ def _handle_file_upload(uploaded_file) -> None:
     if file_bytes is None:
         file_bytes = uploaded_file.getvalue()
 
+    # Same file, different Data Preference: a reread of the other stream. Run
+    # identities and classifications are captured here and carried over below.
+    rereading = bool(
+        state.samples
+        and state.loaded_file == uploaded_file.name
+        and state.file_size == file_size
+        and state.file_hash == file_hash
+    )
+    carry = None
+    if rereading:
+        from ui.session_carryover import capture_session
+
+        carry = capture_session(state.samples)
+
     # Load the file
     import tempfile
     from pathlib import Path
@@ -404,10 +442,17 @@ def _handle_file_upload(uploaded_file) -> None:
             )
 
             status.update(label="Detecting element…")
+            # After x the element is gone but its settings are kept, so the
+            # element they were made for is remembered separately (A3 Note 2).
+            previous_element = (
+                state.element_config.symbol
+                if state.element_config is not None
+                else state.config_element_symbol
+            )
             switching_element = (
-                state.element_config is not None
+                previous_element is not None
                 and result.detected_element is not None
-                and state.element_config.symbol != result.detected_element.symbol
+                and previous_element != result.detected_element.symbol
             )
             loaded_samples = result.samples
 
@@ -425,10 +470,28 @@ def _handle_file_upload(uploaded_file) -> None:
             for sample in loaded_samples:
                 sample.metadata.setdefault("_source_file_name", uploaded_file.name)
 
+            if switching_element:
+                carry = None
+            matched_ids = None
+            if carry is not None:
+                from ui.session_carryover import reuse_observation_ids
+
+                # IDs first, so the originals below share them as on a normal load.
+                matched_ids = reuse_observation_ids(carry, loaded_samples)
+
             import copy
             prepared_processing = ProcessingConfig(data_preference=data_preference_used) if switching_element else copy.deepcopy(state.processing_config)
             prepared_processing.global_cycle_range = False
             original_samples = [s.copy() for s in loaded_samples]
+            if carry is not None:
+                from ui.session_carryover import (
+                    reconcile_calibration_selection,
+                    restore_classification,
+                )
+
+                # After the originals, so "Restore original" means the file's values.
+                restore_classification(carry, loaded_samples)
+                reconcile_calibration_selection(prepared_processing, matched_ids)
             # Commit loaded session state only after all preparation above succeeds.
             state.processing_config = prepared_processing
             if switching_element:
@@ -445,6 +508,10 @@ def _handle_file_upload(uploaded_file) -> None:
                 state.uncertainty_config = UncertaintyConfig()
                 if "selected_ratios" in st.session_state:
                     del st.session_state["selected_ratios"]
+                # The ratio multiselect keeps its own widget value (the old
+                # element's ratios), which Streamlit prefers over ``default``;
+                # this signal makes render_ratio_manager rebuild it (A3 Note 2).
+                st.session_state["_ratio_selection_external_update"] = True
 
             state.samples = loaded_samples
             state.element_config = result.detected_element
@@ -456,6 +523,11 @@ def _handle_file_upload(uploaded_file) -> None:
             on_new_file_loaded(state)
             state.selected_sample_idx = 0
             _reset_cycle_range_state(state)
+            if carry is None:
+                from ui.state import forget_review_ratio
+
+                # A new file opens every tab on its primary ratio.
+                forget_review_ratio()
             _purge_sticky_widget_state()
 
             # Snapshot original samples for "Reset" functionality
@@ -467,6 +539,13 @@ def _handle_file_upload(uploaded_file) -> None:
             status.update(label=f"Successfully loaded {len(result.samples)} samples", state="complete")
 
         st.success(f"Loaded {len(result.samples)} samples")
+        if matched_ids is not None:
+            from ui.session_carryover import describe_reread
+
+            st.info(describe_reread(
+                len(matched_ids), len(loaded_samples),
+                _DATA_PREFERENCE_LABELS.get(data_preference_used, data_preference_used),
+            ))
 
         if result.warnings:
             for warn in result.warnings:
@@ -531,55 +610,51 @@ def _render_sample_list() -> None:
         return
 
     st.divider()
-    st.subheader("Inspect samples")
-    st.caption(
-        "Search and type filters affect this list only. Selecting a sample opens "
-        "Sample Inspector."
-    )
+    st.subheader("Sample navigation")
+    st.caption("Filters apply to this list only.")
 
     theme = get_theme()
     # Get samples (from result if processed, else raw)
     samples = state.result.samples if state.has_result else state.samples
 
     # Per-type counts (normalised so BLANK/STANDARD collapse to BLK/STD)
-    type_counts: dict = {}
-    for sample in samples:
-        code = theme.normalize_sample_type(sample.sample_type)
-        type_counts[code] = type_counts.get(code, 0) + 1
+    type_counts = sample_type_counts(samples)
 
     # Name search
-    search = (
+    search = normalise_search(
         st.text_input(
             "Filter inspect-sample list",
-            key="sample_search",
+            key=SEARCH_KEY,
             placeholder="🔍 Filter samples…",
             label_visibility="collapsed",
         )
-        .strip()
-        .lower()
     )
 
-    # Type filters (with per-type counts)
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        show_std = st.checkbox(f"STD ({type_counts.get('STD', 0)})", value=True, key="filter_std")
-    with col2:
-        show_smp = st.checkbox(f"SMP ({type_counts.get('SMP', 0)})", value=True, key="filter_smp")
-    with col3:
-        show_blk = st.checkbox(f"BLK ({type_counts.get('BLK', 0)})", value=True, key="filter_blk")
+    # Type filters (with per-type counts). QC gets a filter only when the
+    # session has QC runs; other unrecognised types are counted as SMP by
+    # normalize_sample_type, so every run is reachable from the picker.
+    type_codes = sidebar_type_codes(type_counts)
+    filter_by_type = {}
+    for col, code in zip(st.columns(len(type_codes)), type_codes):
+        with col:
+            filter_by_type[code] = st.checkbox(
+                f"{code} ({type_counts.get(code, 0)})",
+                value=True,
+                key=type_filter_key(code),
+            )
 
-    filter_by_type = {"STD": show_std, "SMP": show_smp, "BLK": show_blk}
+    # The same rule decides the Inspector's "Filtered runs" arrow scope (IN1).
+    filtered_samples = filter_samples(samples, filter_by_type, search)
 
-    filtered_samples = []
-    for i, sample in enumerate(samples):
-        code = theme.normalize_sample_type(sample.sample_type)
-        # Only the three governed types are listed (matches prior behaviour;
-        # QC/other types have no filter toggle and stay hidden).
-        if not filter_by_type.get(code, False):
-            continue
-        if search and search not in sample.name.lower():
-            continue
-        filtered_samples.append((i, sample))
+    # The picker cannot show a run that the filters hide, so say so rather
+    # than let it display a different run from the one open in the Inspector.
+    open_idx = state.selected_sample_idx
+    if 0 <= open_idx < len(samples) and all(i != open_idx for i, _ in filtered_samples):
+        open_sample = samples[open_idx]
+        st.caption(
+            f"The run open in Sample Inspector ({open_sample.name} · run "
+            f"{open_sample.run_number}) is hidden by the type filter or search."
+        )
 
     # Sample list — one full-width button per sample, with redundant colour,
     # shape, and type code inlined into the button label.
@@ -597,8 +672,19 @@ def _render_sample_list() -> None:
             ),
             None,
         )
-        if st.session_state.get("sample_selectbox_picker") not in option_ids:
-            st.session_state.pop("sample_selectbox_picker", None)
+        picker_value = st.session_state.get(SAMPLE_PICKER_KEY)
+        if selected_id is None:
+            # The open run is hidden by the filter, so the picker shows no
+            # run. The value is set, not dropped: dropping it left the browser
+            # showing its last choice while the server held the default, and
+            # the browser's value then arrived as a change on the next rerun
+            # and opened that run (manual check 2.3, plan 2 follow-up).
+            if picker_value is not None:
+                st.session_state[SAMPLE_PICKER_KEY] = None
+        elif picker_value != selected_id:
+            # The selection changed outside the picker (e.g. an Inspector
+            # hand-off); show the run that is actually selected.
+            st.session_state[SAMPLE_PICKER_KEY] = selected_id
 
         def format_sample_option(observation_id: str) -> str:
             orig_idx, sample = by_id[observation_id]
@@ -608,19 +694,20 @@ def _render_sample_list() -> None:
             return f"{marker} · {sample.name} · run {sample.run_number} · #{orig_idx + 1}"
 
         def select_sidebar_sample() -> None:
-            chosen = st.session_state.get("sample_selectbox_picker")
+            chosen = st.session_state.get(SAMPLE_PICKER_KEY)
             if chosen in by_id:
                 _handle_sidebar_sample_selection(state, by_id[chosen][0], rerun=False)
 
         st.selectbox(
-            "Select a sample to open Sample Inspector",
+            "Sample or run",
             options=option_ids,
-            index=option_ids.index(selected_id) if selected_id in option_ids else 0,
+            index=option_ids.index(selected_id) if selected_id in option_ids else None,
             format_func=format_sample_option,
-            key="sample_selectbox_picker",
+            key=SAMPLE_PICKER_KEY,
             on_change=select_sidebar_sample,
+            placeholder=SAMPLE_PICKER_HIDDEN_PLACEHOLDER,
         )
-        chosen = st.session_state.get("sample_selectbox_picker")
+        chosen = st.session_state.get(SAMPLE_PICKER_KEY)
         if st.button(
             "Open selected sample",
             key="open_selected_sample_button",
@@ -682,6 +769,11 @@ def render_plot_display_options() -> None:
         elif element_cfg.supports_ssb:
             has_iif_like_layer = bool(proc_cfg.enable_ssb)
             iif_like_label = "SSB-corrected"
+        if element_cfg.symbol == "Pb" and proc_cfg.apply_mass_bias_correction:
+            # Pb–Tl external normalization produces the Tl-normalized layer
+            # whether or not the optional Pb-standard calibration follows.
+            has_iif_like_layer = True
+            iif_like_label = "Tl-normalized"
 
     # Pb-standard calibration: the Tl-only and final layers get independent
     # toggles, and the calibration suppresses the separate drift layer.
@@ -843,7 +935,7 @@ def _render_plot_appearance() -> None:
     """Render plot appearance controls (Retro Style)."""
     state = get_state()
 
-    with st.sidebar.expander("Visualisation Settings", expanded=False):
+    with st.sidebar.expander("Plot and display settings", expanded=False):
         config = dict(state.plot_config)
 
         # Clamp saved settings from the former 300–1000 px range.
@@ -908,6 +1000,8 @@ def _handle_sidebar_sample_selection(state, sample_idx: int, *, rerun: bool = Tr
     mutate-after-instantiation anti-pattern.
     Callbacks pass ``rerun=False`` because Streamlit reruns after the callback.
     """
+    # An explicit choice supersedes any pending classification-edit hand-off.
+    clear_inspector_edit_handoff()
     state.select_sample(sample_idx)
     st.session_state[MAIN_SECTION_KEY] = "Sample Inspector"
     st.session_state[MAIN_SECTION_WIDGET_KEY] = "Sample Inspector"
@@ -944,6 +1038,7 @@ def _reset_cycle_range_state(state) -> None:
             "global_cycle_range_toggle",
             "global_cycle_range_slider",
             "_traceiso_cycle_ranges",  # item 69: structural dict key
+            SESSION_KEY_INSPECTOR_EDIT_HANDOFF,
         }
     ]
     for key in keys_to_remove:

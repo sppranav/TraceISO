@@ -614,10 +614,8 @@ def render_per_sample_contributor_matrix(
         profile_defaults = PROFILE_DEFAULTS
 
     with st.expander("Sample contributor applicability", expanded=expanded):
-        st.caption(
-            "Select which uncertainty contributors apply to each sample. "
-            "Changes are staged until **Apply changes** is clicked."
-        )
+        # The staged status label above the matrix (UN4) says when edits apply.
+        st.caption("Select which uncertainty contributors apply to each sample.")
 
         if render_profile_manager(
             profiles=profiles,

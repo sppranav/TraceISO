@@ -14,6 +14,7 @@ import traceback
 import streamlit as st
 
 from config.constants import APP_VERSION
+from ui.components.data_table import DataColumn, render_table
 
 KEY = "_developer_diagnostics_v1"
 
@@ -126,6 +127,17 @@ def build_diagnostic_report(state):
     return json.dumps(_json_value(payload), indent=2, ensure_ascii=False, allow_nan=False)
 
 
+#: Display columns of the Developer diagnostics timing table (C15).
+TIMING_COLUMNS = [
+    DataColumn("Operation", "Operation"),
+    DataColumn("calls", "Calls", kind="count"),
+    DataColumn("failures", "Failures", kind="count"),
+    DataColumn("total_seconds", "Total (s)", kind="working"),
+    DataColumn("last_seconds", "Last (s)", kind="working"),
+    DataColumn("max_seconds", "Max (s)", kind="working"),
+]
+
+
 def render_diagnostics(state):
     """Render after the workspace so downloads include the current render's diagnostics."""
     if not state.dev_mode:
@@ -137,7 +149,7 @@ def render_diagnostics(state):
         data = _store()
         rows = [{"Operation": name, **row} for name, row in data["performance"].items()]
         if rows:
-            st.dataframe(rows, hide_index=True, width="stretch")
+            render_table(TIMING_COLUMNS, rows, key="developer_diagnostics_table")
         else:
             st.caption("No timings yet. Execute data reduction or open a results/uncertainty view.")
         for name, counts in data.get("cache", {}).items():

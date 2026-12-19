@@ -11,6 +11,8 @@ import streamlit as st
 
 from config.settings import UncertaintyConfig, is_russell_law_normalization_engine
 from domain.models import ReprodResult
+from ui.components.data_table import DataColumn, MISSING, cell_text, render_table
+from file_io.sanitize import format_isotope_label
 from ui.formatting import format_uncertainty
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
@@ -21,6 +23,8 @@ from ui.tabs.uncertainty_sections.config_controls import (
 )
 from ui.runtime_budget_cache import get_cached_runtime_budget
 from ui.config_plotly import (
+    chart_export_name,
+    session_export_stem,
     get_plotly_config,
     PLOTLY_AXIS_TITLE_FONT_SIZE,
     PLOTLY_BASE_FONT_SIZE,
@@ -292,7 +296,7 @@ def _render_standard_repeatability(
 
     # Include/exclude table directly below the plot
     prev_excluded = list(u_config.excluded_standards)
-    u_config = _render_std_include_table(reprod, u_config, key_prefix="reprod")
+    u_config = _render_std_include_table(reprod, u_config, key_prefix="reprod", ratio_name=ratio_name)
     if sorted(u_config.excluded_standards) != sorted(prev_excluded):
         state.uncertainty_config = u_config
         st.rerun()
@@ -305,7 +309,7 @@ def _render_standard_repeatability(
         )
 
     with st.expander("Per-standard detail", expanded=False):
-        _render_reprod_detail_section(reprod)
+        _render_reprod_detail_section(reprod, ratio_name)
 
     with st.expander("Segment details & break controls", expanded=False):
         if reprod.segment_sds:
@@ -531,7 +535,13 @@ def _render_sequence_plot(
 ) -> None:
     """Render the standard-sequence plot for the active u_std_repeatability method."""
     fig = _build_reprod_sequence_figure(reprod, ratio_name, engine_a_mode=engine_a_mode)
-    st.plotly_chart(fig, width="stretch", config=get_plotly_config())
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        config=get_plotly_config(
+            chart_export_name(session_export_stem(), ratio_name, "StandardRepeatability")
+        ),
+    )
     if reprod.method == "sd_of_means":
         st.caption(
             "Diamonds: included reference-material run means. Black line: their mean. "
@@ -808,7 +818,7 @@ def _build_reprod_sequence_figure(
         title=f"Standard Sequence ({method_label})",
         xaxis_title="Sequence Number",
         yaxis_title=format_name(ratio_name),
-        height=400,
+        height=460,
         margin=dict(l=80, r=20, t=50, b=70),
         legend=dict(
             orientation="v",
@@ -989,17 +999,28 @@ def _format_reprod_detail_dataframe(detail_df: pd.DataFrame) -> pd.DataFrame:
     return detail_df.copy()
 
 
-def _reprod_detail_column_config(detail_df: pd.DataFrame) -> dict:
-    """NumberColumn config for all numeric columns in a reprod detail table."""
-    text_cols = {"Standard", "Sequence Number", "Segment"}
-    return {
-        col: st.column_config.NumberColumn(col, format="%.8f")
-        for col in detail_df.columns
-        if col not in text_cols and pd.api.types.is_numeric_dtype(detail_df[col])
-    }
+def _reprod_detail_columns(detail_df: pd.DataFrame, ratio_name: str) -> list[DataColumn]:
+    """Columns of a repeatability detail table (C6).
+
+    Every ratio (means, segment references, LOO predictions) shows 6 decimals
+    (D1), so a deviation or residual can be checked against the two ratios it
+    is the difference of; deviations and residuals are working values.
+    """
+    columns = []
+    for col in detail_df.columns:
+        label = format_isotope_label(ratio_name) if col in {"Mean", "Actual mean"} else col
+        kind = {
+            "Standard": "sample", "Sequence Number": "run", "Segment": "count",
+            "Mean": "ratio", "Actual mean": "ratio", "LOO predicted": "ratio",
+            "Reference mean": "ratio", "Reference median": "ratio",
+            "Deviation (mean - reference)": "difference",
+            "Residual (actual - predicted)": "difference",
+        }.get(col, "working")
+        columns.append(DataColumn(col, label, kind=kind, numeric=col == "Sequence Number"))
+    return columns
 
 
-def _render_reprod_detail_section(reprod: ReprodResult) -> None:
+def _render_reprod_detail_section(reprod: ReprodResult, ratio_name: str) -> None:
     """Render the method-specific repeatability detail summary and table."""
     captions: list[str]
     summary_items: list[tuple[str, str]]
@@ -1013,11 +1034,11 @@ def _render_reprod_detail_section(reprod: ReprodResult) -> None:
             ("Residual count", str(int(stats["n_residuals"] or 0))),
             (
                 "Mean residual",
-                "n/a" if stats["mean_residual"] is None else f"{float(stats['mean_residual']):.8f}",
+                cell_text(DataColumn("mean_residual", "Mean residual", kind="difference"), stats),
             ),
             (
                 "Residual SD (ddof=1)",
-                "n/a" if stats["residual_sd"] is None else f"{float(stats['residual_sd']):.8f}",
+                cell_text(DataColumn("residual_sd", "Residual SD", kind="working"), stats),
             ),
         ]
         captions = [
@@ -1039,11 +1060,11 @@ def _render_reprod_detail_section(reprod: ReprodResult) -> None:
             ("Included standards", str(int(stats["n_included"] or 0))),
             (
                 "Overall median",
-                "n/a" if stats["overall_median"] is None else f"{float(stats['overall_median']):.8f}",
+                cell_text(DataColumn("overall_median", "Overall median", kind="ratio"), stats),
             ),
             (
                 str(stats["spread_label"]),
-                "n/a" if stats["spread_value"] is None else format_uncertainty(float(stats["spread_value"])),
+                MISSING if stats["spread_value"] is None else format_uncertainty(float(stats["spread_value"])),
             ),
         ]
         captions = [
@@ -1066,11 +1087,11 @@ def _render_reprod_detail_section(reprod: ReprodResult) -> None:
             ("Included standards", str(int(stats["n_included"] or 0))),
             (
                 "Overall mean",
-                "n/a" if stats["overall_mean"] is None else f"{float(stats['overall_mean']):.8f}",
+                cell_text(DataColumn("overall_mean", "Overall mean", kind="ratio"), stats),
             ),
             (
                 str(stats["spread_label"]),
-                "n/a" if stats["spread_value"] is None else format_uncertainty(float(stats["spread_value"])),
+                MISSING if stats["spread_value"] is None else format_uncertainty(float(stats["spread_value"])),
             ),
         ]
         captions = [
@@ -1090,11 +1111,10 @@ def _render_reprod_detail_section(reprod: ReprodResult) -> None:
     for caption in captions:
         st.caption(caption)
     _reprod_df = _format_reprod_detail_dataframe(detail_df)
-    st.dataframe(
-        _reprod_df,
-        width="stretch",
-        hide_index=True,
-        column_config=_reprod_detail_column_config(_reprod_df),
+    render_table(
+        _reprod_detail_columns(_reprod_df, ratio_name),
+        _reprod_df.to_dict("records"),
+        key="repeatability_detail_table",
     )
 
 
@@ -1122,7 +1142,7 @@ def _render_segment_cards(reprod: ReprodResult) -> None:
             else:
                 st.caption(f"N = {n} standards")
             st.metric("SD", format_uncertainty(sd) if sd > 0 else "\u2014")
-            st.caption(f"\u03bd = {dof}")
+            st.caption(f"$\\nu$ = {dof}")
 
 
 def _render_std_include_table(
@@ -1131,6 +1151,7 @@ def _render_std_include_table(
     *,
     key_prefix: str = "reprod",
     expander_label: str = "Standard Include/Exclude",
+    ratio_name: str | None = None,
 ) -> UncertaintyConfig:
     """Compact checkbox table for standard include/exclude."""
     if not reprod.std_names:
@@ -1167,7 +1188,10 @@ def _render_std_include_table(
                 column_config={
                     "Include": st.column_config.CheckboxColumn("Include", default=True),
                     "Standard": st.column_config.TextColumn("Standard", disabled=True),
-                    "Mean": st.column_config.NumberColumn("Mean", format="%.6f", disabled=True),
+                    "Mean": st.column_config.NumberColumn(
+                        format_isotope_label(ratio_name) if ratio_name else "Ratio",
+                        format="%.6f", disabled=True,
+                    ),
                     "Segment": st.column_config.NumberColumn("Segment", disabled=True),
                 },
                 width="stretch",

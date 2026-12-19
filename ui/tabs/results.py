@@ -9,14 +9,15 @@ import streamlit as st
 
 from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
 from domain.filters.outlier import get_filtered_values
-from domain.ratio_selection import select_best_ratio_layer
+from domain.ratio_selection import PB_STANDARD_LAYER_KEY, select_best_ratio_layer
+from ui.components import figure_download
 from ui.components.workspace_ui import (
     render_compact_metadata,
     render_next_step,
     render_subview_nav,
 )
 from ui.navigation import request_main_section, resolve_subview_selection
-from ui.state import get_state
+from ui.state import get_review_ratio, get_state, preferred_ratio_index, remember_review_ratio
 from ui.utils import (
     format_delta_label,
     format_isotope_label,
@@ -32,6 +33,8 @@ from ui.config_plotly import (
     PLOTLY_AXIS_TITLE_FONT_SIZE,
     PLOTLY_BASE_FONT_SIZE,
     PLOTLY_TITLE_FONT_SIZE,
+    chart_export_name,
+    session_export_stem,
 )
 _SELECTED_PLOT_EXPORT_WIDTH = 1200
 _SELECTED_PLOT_EXPORT_HEIGHT = 800
@@ -108,65 +111,68 @@ def _render_results_figure(
     theme,
     key: str,
     filename: str,
-    display_height: int,
     export_width: int,
     export_height: int,
     publication=None,
     precision_export: bool = False,
-    single_view: bool = False,
+    large_single_view_text: bool = True,
     outside_title: Optional[str] = None,
 ) -> None:
-    """Render one publication plot, or the compact/enlarged pair for other views."""
+    """Render one chart, directly in its publication-styled export view.
+
+    There is no compact screen chart and no toggle for an enlarged view: the
+    export figure is what the page shows and what the camera and the full-plot
+    button save. ``large_single_view_text=False`` keeps the standard export
+    typography; the Overview charts use it because the 28-pt boost crowds them.
+    Precision Comparison keeps its own precision typography and never gets the
+    boost.
+    """
     from ui.config_plotly import get_plotly_config
 
-    show_export = single_view
-    if not single_view:
-        _apply_results_plot_sizing(fig, theme, profile="screen")
-        screen_config = get_plotly_config(filename, width=export_width, height=export_height)
-        screen_config["modeBarButtonsToRemove"] = [
-            *screen_config["modeBarButtonsToRemove"],
-            "toImage",
-        ]
-        st.plotly_chart(
-            fig,
-            width="stretch",
-            height=display_height,
-            key=key,
-            config=screen_config,
-        )
-        show_export = st.checkbox(
-            "Enlarged export view",
-            value=False,
-            key=f"{key}_export_view",
-            help="Open the independently styled publication figure; use its camera button for PNG or SVG.",
-        )
-    if show_export:
-        export_fig = _build_results_export_figure(
-            fig, theme, height=export_height, precision_export=precision_export,
-        )
-        export_config = get_plotly_config(filename, width=export_width, height=export_height)
-        if single_view:
-            export_fig.update_layout(font_size=28, title_font_size=28, legend_font_size=26)
-            export_fig.update_xaxes(tickfont_size=28, title_font_size=32, automargin=True)
-            export_fig.update_yaxes(tickfont_size=28, title_font_size=32, automargin=True)
-            export_fig.update_annotations(font_size=24)
-        if publication is not None:
-            from ui.components.group_plot_publication import apply_publication_sizing
-            apply_publication_sizing(export_fig, publication)
-            export_config = get_plotly_config(filename, format=publication["format"],
-                width=export_fig.layout.width, height=export_fig.layout.height)
-            if publication["format"] == "png":
-                export_config["toImageButtonOptions"]["scale"] = publication["dpi"] / 96
-        if outside_title is not None:
-            st.markdown(f"**{outside_title}**")
-            export_fig.update_layout(title_text="")
-        st.plotly_chart(
-            export_fig,
-            width=export_fig.layout.width if publication else "stretch",
-            height=export_fig.layout.height if publication else _RESULTS_ENLARGED_DISPLAY_HEIGHT,
-            key=key if single_view else f"{key}_export",
-            config=export_config,
-        )
+    export_fig = _build_results_export_figure(
+        fig, theme, height=export_height, precision_export=precision_export,
+    )
+    export_config = get_plotly_config(filename, width=export_width, height=export_height)
+    if large_single_view_text and not precision_export:
+        export_fig.update_layout(font_size=28, title_font_size=28, legend_font_size=26)
+        export_fig.update_xaxes(tickfont_size=28, title_font_size=32, automargin=True)
+        export_fig.update_yaxes(tickfont_size=28, title_font_size=32, automargin=True)
+        export_fig.update_annotations(font_size=24)
+    if publication is not None:
+        from ui.components.group_plot_publication import apply_publication_sizing
+        apply_publication_sizing(export_fig, publication)
+        export_config = get_plotly_config(filename, format=publication["format"],
+            width=export_fig.layout.width, height=export_fig.layout.height)
+        if publication["format"] == "png":
+            export_config["toImageButtonOptions"]["scale"] = publication["dpi"] / 96
+    if outside_title is not None:
+        st.markdown(f"**{outside_title}**")
+        export_fig.update_layout(title_text="")
+    st.plotly_chart(
+        export_fig,
+        width=export_fig.layout.width if publication else "stretch",
+        height=export_fig.layout.height if publication else _RESULTS_ENLARGED_DISPLAY_HEIGHT,
+        key=key,
+        config=export_config,
+    )
+
+    from plotly.graph_objects import Figure
+
+    options = export_config["toImageButtonOptions"]
+    width, height = options["width"], options["height"]
+    download_fig = Figure(export_fig).update_layout(width=width, height=height)
+    figure_download.render_figure_download(
+        download_fig,
+        image_format=options["format"],
+        filename=options["filename"],
+        key=f"{key}_full_download",
+        help_text=(
+            f"Downloads the whole plot at {width} × {height} px with the current settings; "
+            "browser zoom and legend clicks are not included."
+        ),
+        scale=options.get("scale", 1),
+        source="ui/tabs/results.py",
+    )
 
 
 @dataclass(frozen=True)
@@ -224,6 +230,26 @@ def _eligible_reported_uncertainty_overrides(overrides, samples, state):
     }
 
 
+def _reported_delta_u_caption(delta_metrics, eligible_samples) -> Optional[str]:
+    """Caption for Reported U on a delta chart when some runs have no bar.
+
+    Of the plotted runs eligible for a Reported U bar, counts those with no
+    delta uncertainty budget (``error_expanded`` is NaN).
+    """
+    eligible_ids = {sample.observation_id for sample in eligible_samples}
+    plotted = [
+        metric for key, metric in (delta_metrics or {}).items()
+        if metric.get("observation_id", key) in eligible_ids
+    ]
+    without = sum(
+        1 for metric in plotted
+        if not np.isfinite(float(metric.get("error_expanded", np.nan)))
+    )
+    if not without:
+        return None
+    return f"Reported U: {without} of {len(plotted)} runs have no delta uncertainty budget."
+
+
 def _build_results_runtime_delta_map(
     samples,
     ratio_names,
@@ -260,6 +286,7 @@ def _render_manual_certified_controls(
     default_value: Optional[float] = None,
     default_uncertainty: Optional[float] = None,
     uncertainty_help: Optional[str] = None,
+    missing_caption: Optional[str] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
     """Render manual certified/reference overlay controls.
 
@@ -273,6 +300,9 @@ def _render_manual_certified_controls(
     )
     if not show_overlay:
         return None, None
+
+    if missing_caption:
+        st.caption(missing_caption)
 
     col_value, col_uncertainty = st.columns(2)
     with col_value:
@@ -351,15 +381,13 @@ def render_results_tab() -> None:
         st.warning("No ratio data available.")
         return
 
-    # Default to primary ratio (has certified value / standard-sample bracketing / uncertainty)
-    default_idx = 0
-    if state.element_config and state.element_config.primary_ratio:
-        primary = state.element_config.primary_ratio
-        if primary in ratio_list:
-            default_idx = ratio_list.index(primary)
-
-    if st.session_state.get("results_ratio_select") not in ratio_list:
-        st.session_state.pop("results_ratio_select", None)
+    # Default to the review ratio picked in Results, the Inspector or
+    # Uncertainty (UI/UX small defects A2), else the primary ratio (certified
+    # value / standard-sample bracketing / uncertainty).
+    primary = state.element_config.primary_ratio if state.element_config else None
+    default_idx = preferred_ratio_index(
+        "results_ratio_select", ratio_list, [get_review_ratio(), primary]
+    )
 
     # Migrate stale per-section axis keys to the single shared key (one-time,
     # before the widget is instantiated so no widget state is overwritten).
@@ -398,6 +426,8 @@ def render_results_tab() -> None:
             index=default_idx,
             format_func=format_isotope_label,
             key="results_ratio_select",
+            on_change=remember_review_ratio,
+            args=("results_ratio_select",),
         )
 
     with col_filter:
@@ -445,7 +475,9 @@ def render_results_tab() -> None:
         return
 
     # Compact metadata line — combines filter caption and layer description.
-    layer_label = _get_results_layer_label(filtered_samples, selected_ratio, state)
+    layer_label, layer_details = _get_results_layer_label(
+        filtered_samples, selected_ratio, state
+    )
     meta_items = [("Layer", layer_label)]
     filter_caption = get_filtered_sample_caption(
         showing=len(filtered_samples),
@@ -454,11 +486,12 @@ def render_results_tab() -> None:
     if filter_caption is not None:
         meta_items.append(("Samples shown", filter_caption))
     render_compact_metadata(meta_items)
+    _render_layer_details(layer_details, layer_label == MIXED_SCALES_LAYER_SUMMARY)
 
     # Get cycle ranges from Inspector tab (session state)
     cycle_ranges = get_cycle_ranges(state)
 
-    # Get filter settings for re-filtering within cycle ranges
+    # Filter settings, passed on for call compatibility (windows do not re-filter)
     filter_method = state.processing_config.filter_method if state.processing_config else "None"
     filter_threshold = (
         state.processing_config.get_active_filter_threshold()
@@ -466,7 +499,7 @@ def render_results_tab() -> None:
         else 2.0
     )
 
-    # Lazy sub-view selector (`sub_views` is declared above the control row)
+    # Lazy sub-view selector (`sub_views` is declared above the control row).
     selected_view = render_subview_nav(
         "Results View",
         sub_views,
@@ -536,45 +569,72 @@ def _get_certified_value(ratio_name: str) -> Optional[float]:
     return overlay.value if overlay is not None else None
 
 
-def _get_certified_overlay(ratio_name: str) -> Optional[CertifiedOverlay]:
-    """Return the active certified value and its Results-plot band."""
-    from config.reference_materials import (
-        derive_certified_value,
-        get_crm_ratios,
+def _selected_reference_material() -> Optional[str]:
+    """Return the reference material chosen in Session Configuration, if any."""
+    processing_config = get_state().processing_config
+    name = getattr(processing_config, "reference_material", None) if processing_config else None
+    return name or None
+
+
+def _certified_missing_caption(
+    overlay: Optional[CertifiedOverlay],
+    rm_name: Optional[str],
+    ratio_name: str,
+) -> Optional[str]:
+    """Say so when the selected material gives no value for this ratio."""
+    if overlay is not None or not rm_name:
+        return None
+    return (
+        f"{rm_name} has no certified or derived value for {ratio_name}; "
+        "enter a comparison value manually."
     )
+
+
+def _render_certified_ratio_controls(
+    key_prefix: str,
+    ratio_name: str,
+) -> Tuple[Optional[float], Optional[float], Optional[CertifiedOverlay]]:
+    """Render the certified-ratio overlay controls of a ratio chart.
+
+    Returns the entered value and band uncertainty, and the overlay that
+    supplied the defaults.
+    """
+    crm_overlay = _get_certified_overlay(ratio_name)
+    certified_value, certified_uncertainty = _render_manual_certified_controls(
+        key_prefix,
+        checkbox_label="Show certified value",
+        value_label="Certified value",
+        uncertainty_label=_certified_uncertainty_label(crm_overlay),
+        value_format="%.6f",
+        default_value=crm_overlay.value if crm_overlay else None,
+        default_uncertainty=(
+            crm_overlay.band_uncertainty if crm_overlay else None
+        ),
+        uncertainty_help=_certified_overlay_help(crm_overlay),
+        missing_caption=_certified_missing_caption(
+            crm_overlay, _selected_reference_material(), ratio_name,
+        ),
+    )
+    return certified_value, certified_uncertainty, crm_overlay
+
+
+def _get_certified_overlay(ratio_name: str) -> Optional[CertifiedOverlay]:
+    """Return the active certified value and its Results-plot band.
+
+    With a reference material selected, only that material's direct or derived
+    value is used; when it has neither, there is no overlay default, so another
+    material's value is never presented under its name. The element defaults
+    and the derived-ratio solver apply only when no material is selected.
+    """
+    from config.reference_materials import derive_certified_value
 
     state = get_state()
     if not state.element_config:
         return None
 
-    rm_name = None
-    if state.processing_config and state.processing_config.reference_material:
-        rm_name = state.processing_config.reference_material
-        direct_crm_ratios = get_crm_ratios(
-            state.element_config.symbol,
-            rm_name,
-            derive=False,
-        )
-        crm_ratios = get_crm_ratios(
-            state.element_config.symbol,
-            rm_name,
-            derive=True,
-        )
-        if ratio_name in crm_ratios:
-            value, stated_uncertainty, stated_k = crm_ratios[ratio_name]
-            is_derived = ratio_name not in direct_crm_ratios
-            band_uncertainty, coverage_factor_k = _overlay_band_values(
-                stated_uncertainty,
-                stated_k,
-                derived=is_derived,
-            )
-            return CertifiedOverlay(
-                value=float(value),
-                band_uncertainty=band_uncertainty,
-                coverage_factor_k=coverage_factor_k,
-                source=rm_name,
-                derived=is_derived,
-            )
+    rm_name = _selected_reference_material()
+    if rm_name:
+        return _material_overlay(state.element_config.symbol, rm_name, ratio_name)
 
     # Fall back to element config defaults
     if state.element_config.certified_values:
@@ -589,7 +649,7 @@ def _get_certified_overlay(ratio_name: str) -> Optional[CertifiedOverlay]:
                 value=float(cv.value),
                 band_uncertainty=band_uncertainty,
                 coverage_factor_k=coverage_factor_k,
-                source=str(getattr(cv, "source", "") or rm_name or "Element config"),
+                source=str(getattr(cv, "source", "") or "Element config"),
                 derived=False,
             )
 
@@ -597,7 +657,7 @@ def _get_certified_overlay(ratio_name: str) -> Optional[CertifiedOverlay]:
     derived = derive_certified_value(
         state.element_config.symbol,
         ratio_name,
-        crm_name=rm_name,
+        crm_name=None,
     )
     if derived is not None:
         band_uncertainty, coverage_factor_k = _overlay_band_values(
@@ -609,11 +669,43 @@ def _get_certified_overlay(ratio_name: str) -> Optional[CertifiedOverlay]:
             value=float(derived[0]),
             band_uncertainty=band_uncertainty,
             coverage_factor_k=coverage_factor_k,
-            source=rm_name or "Derived CRM ratio",
+            source="Derived CRM ratio",
             derived=True,
         )
 
     return None
+
+
+def _material_overlay(
+    symbol: str,
+    material: str,
+    ratio_name: str,
+) -> Optional[CertifiedOverlay]:
+    """Return one material's direct or derived value for a ratio, or ``None``.
+
+    A direct certificate value keeps its stated uncertainty and coverage factor;
+    a derived (inverse or multi-hop) value carries a propagated standard
+    uncertainty, expanded to k=2 for the band.
+    """
+    from config.reference_materials import get_crm_ratios
+
+    crm_ratios = get_crm_ratios(symbol, material, derive=True)
+    if ratio_name not in crm_ratios:
+        return None
+    value, stated_uncertainty, stated_k = crm_ratios[ratio_name]
+    is_derived = ratio_name not in get_crm_ratios(symbol, material, derive=False)
+    band_uncertainty, coverage_factor_k = _overlay_band_values(
+        stated_uncertainty,
+        stated_k,
+        derived=is_derived,
+    )
+    return CertifiedOverlay(
+        value=float(value),
+        band_uncertainty=band_uncertainty,
+        coverage_factor_k=coverage_factor_k,
+        source=material,
+        derived=is_derived,
+    )
 
 
 def _overlay_band_values(
@@ -673,8 +765,18 @@ def _certified_overlay_help(overlay: Optional[CertifiedOverlay]) -> str:
     )
 
 
-def _get_results_layer_label(samples, ratio_name: str, state) -> str:
-    """Describe which correction layer is shown for the selected ratio."""
+#: Layer summary when certified-scale SSB points share the plot with measured ones.
+MIXED_SCALES_LAYER_SUMMARY = "Mixed scales: SSB-corrected and measured ratios"
+
+
+def _get_results_layer_label(samples, ratio_name: str, state) -> tuple[str, str]:
+    """Describe which correction layer is shown for the selected ratio.
+
+    Returns ``(summary, details)``. The summary is short enough for the
+    metadata line and keeps the scale warning visible when certified-scale SSB
+    points are plotted with measured-scale points. ``details`` gives the run
+    count per layer, or "" when every run shows the same layer.
+    """
     del state  # kept in the signature for stable callers
     selected = []
     for sample in samples:
@@ -683,7 +785,7 @@ def _get_results_layer_label(samples, ratio_name: str, state) -> str:
             selected.append((sample, layer))
 
     if not selected:
-        return f"No ratio layer is available for `{ratio_name}`."
+        return f"No ratio layer is available for {ratio_name}", ""
 
     counts = Counter(layer.key for _sample, layer in selected)
     labels = {layer.key: layer.label for _sample, layer in selected}
@@ -705,24 +807,51 @@ def _get_results_layer_label(samples, ratio_name: str, state) -> str:
             labels["corrected"] = "Blank-corrected"
 
     if len(counts) == 1:
-        key = next(iter(counts))
-        caption = f"Showing {labels[key]} ratios for `{ratio_name}`."
-    else:
-        total = len(selected)
-        details = "; ".join(
-            f"{labels[key]} {count}/{total}"
-            for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-        )
-        caption = f"Showing mixed ratio layers for `{ratio_name}`: {details}."
+        return f"{labels[next(iter(counts))]} ratios", ""
 
-    if "ssb" in counts and any(key != "ssb" for key in counts):
-        caption += (
-            " This combines certified-scale SSB points with measured-scale points; "
-            "do not interpret the overview as one homogeneous ratio scale."
-        )
-    return caption
+    total = len(selected)
+    per_layer = " · ".join(
+        f"{labels[key]} {count}"
+        for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    )
+    if "ssb" in counts:
+        return MIXED_SCALES_LAYER_SUMMARY, f"{per_layer} (of {total} runs)"
+    # Without SSB the counts are the summary ("Raw 85 · Blank-corrected 84"),
+    # not hidden behind "Mixed correction layers" (UI/UX small defects F1).
+    return per_layer, ""
 
 
+def _render_layer_details(details: str, mixed_scales: bool) -> None:
+    """Collapsed run counts per ratio layer, with the scale caution when needed."""
+    if not details:
+        return
+    with st.expander("Layer details", expanded=False):
+        st.caption(f"Runs per layer: {details}.")
+        if mixed_scales:
+            st.caption(
+                "SSB-corrected points are on the certified scale and the others on "
+                "the measured scale, so the overview is not one homogeneous ratio scale."
+            )
+
+
+
+
+#: Display layers that put the absolute ratio on the certified scale.
+_CORRECTED_ABSOLUTE_RATIO_LAYERS = frozenset({"ssb", PB_STANDARD_LAYER_KEY})
+
+
+def _absolute_ratio_on_corrected_scale(samples, ratio_name: str) -> bool:
+    """Whether any plotted run shows an SSB-corrected or Pb-calibrated ratio.
+
+    Read from the displayed layers rather than the settings: the pipeline writes
+    SSB output only when SSB actually ran (not under Pb-Tl or internal
+    normalization), so delta-only bracketing leaves measured-scale ratios here.
+    """
+    for sample in samples:
+        layer = select_best_ratio_layer(sample, ratio_name)
+        if layer is not None and layer.key in _CORRECTED_ABSOLUTE_RATIO_LAYERS:
+            return True
+    return False
 
 
 def _render_overview(
@@ -733,7 +862,7 @@ def _render_overview(
     drift_fit_info=None,
     axis_choice: str = "Names",
 ) -> None:
-    """Render the reported output first, with optional aligned diagnostics."""
+    """Render the reported output first, then the always-shown intensity diagnostics."""
     state = get_state()
     x_axis_mode = "run_order" if axis_choice == "Run order" else "category"
     common = {
@@ -746,7 +875,9 @@ def _render_overview(
 
     if _delta_enabled(state):
         _render_delta_overview(samples, ratio_name, x_axis_mode=x_axis_mode, **common)
-        if st.checkbox(
+        # A corrected absolute ratio is a reported result beside the delta, so
+        # it is always shown; a measured-scale one stays an optional diagnostic.
+        if _absolute_ratio_on_corrected_scale(samples, ratio_name) or st.checkbox(
             "Show aligned absolute-ratio comparison",
             value=False,
             key="sticky_results_show_ratio_comparison",
@@ -769,21 +900,16 @@ def _render_overview(
             axis_choice=axis_choice,
         )
 
-    if st.checkbox(
-        "Show intensity diagnostics",
-        value=False,
-        key="sticky_results_show_intensity_diagnostics",
-    ):
-        st.divider()
-        st.subheader("Intensity diagnostics")
-        st.caption("Mean intensity per sample for each isotope, using the active cycle window and re-filtering.")
-        _render_intensity_overview(
-            samples,
-            cycle_ranges=cycle_ranges,
-            filter_method=filter_method,
-            filter_threshold=filter_threshold,
-            axis_choice=axis_choice,
-        )
+    st.divider()
+    st.subheader("Intensity diagnostics")
+    st.caption("Mean intensity within the active cycle window.")
+    _render_intensity_overview(
+        samples,
+        cycle_ranges=cycle_ranges,
+        filter_method=filter_method,
+        filter_threshold=filter_threshold,
+        axis_choice=axis_choice,
+    )
 
 
 def _render_ratio_overview(
@@ -800,36 +926,26 @@ def _render_ratio_overview(
     from ui.theme import get_theme
 
     st.subheader("Ratio Overview")
-    st.caption("Mean ratio values for the active sample-type and ratio filters.")
 
     col_opt1, col_opt2 = st.columns([2, 4])
     with col_opt1:
         error_choice = st.radio(
             "Error bars",
-            options=["Off", "2 SE", "2 SD", "Reported U (k = actual)"],
+            options=["Off", "2 SE", "2 SD", "Expanded U (reported k)"],
             index=1,
             horizontal=True,
             key="overview_error_mode",
         )
     with col_opt2:
-        crm_overlay = _get_certified_overlay(ratio_name)
-        certified_value, certified_uncertainty = _render_manual_certified_controls(
+        certified_value, certified_uncertainty, crm_overlay = _render_certified_ratio_controls(
             f"overview_certified_ratio_v2_{ratio_name}",
-            checkbox_label="Show certified value",
-            value_label="Certified value",
-            uncertainty_label=_certified_uncertainty_label(crm_overlay),
-            value_format="%.6f",
-            default_value=crm_overlay.value if crm_overlay else None,
-            default_uncertainty=(
-                crm_overlay.band_uncertainty if crm_overlay else None
-            ),
-            uncertainty_help=_certified_overlay_help(crm_overlay),
+            ratio_name,
         )
 
     error_mode_by_label = {
         "2 SE": "2SE",
         "2 SD": "2SD",
-        "Reported U (k = actual)": "U_reported",
+        "Expanded U (reported k)": "U_reported",
     }
     show_errors = error_choice != "Off"
     error_mode = error_mode_by_label.get(error_choice, "2SE")
@@ -886,10 +1002,10 @@ def _render_ratio_overview(
         fig,
         theme=get_theme(),
         key=f"results_overview_chart_{ratio_name}",
-        filename=f"traceiso_{ratio_name.replace('/', '-')}_overview",
-        display_height=_RESULTS_OVERVIEW_DISPLAY_HEIGHT,
+        filename=chart_export_name(session_export_stem(), ratio_name, "RatioOverview"),
         export_width=_OVERVIEW_PLOT_EXPORT_WIDTH,
         export_height=_OVERVIEW_PLOT_EXPORT_HEIGHT,
+        large_single_view_text=False,
     )
 
 def _delta_enabled(state) -> bool:
@@ -946,7 +1062,7 @@ def _render_delta_overview(
         return
 
     from ui.runtime_budget_cache import build_cached_runtime_uncertainty_map
-    from ui.components.stats_charts import create_delta_overview_chart
+    from ui.components.stats_charts import build_delta_metrics, create_delta_overview_chart
     from ui.theme import get_theme
 
     delta_overrides = _build_results_runtime_delta_map(
@@ -964,16 +1080,16 @@ def _render_delta_overview(
     else:
         st.subheader(format_delta_label(ratio_name, reference=reference_name))
     st.caption(
-        "Mean delta values (‰) per sample, using the active cycle window and "
-        "re-filtering. “Reported U” is the full Engine B GUM expanded "
-        "uncertainty of the delta."
+        "Mean delta values (‰) per sample, using the active cycle window. "
+        "“Reported U” is the expanded GUM uncertainty of the "
+        "delta; it appears only where a delta uncertainty budget exists."
     )
 
     delta_col_opt1, delta_col_opt2, delta_col_opt3 = st.columns([2, 1, 3])
     with delta_col_opt1:
         delta_error_choice = st.radio(
             "Error bars",
-            options=["Off", "2 SE", "2 SD", "Reported U (k = actual)"],
+            options=["Off", "2 SE", "2 SD", "Expanded U (reported k)"],
             index=1,
             horizontal=True,
             key="overview_delta_error_mode",
@@ -996,11 +1112,12 @@ def _render_delta_overview(
     delta_error_by_label = {
         "2 SE": "2SE",
         "2 SD": "2SD",
-        "Reported U (k = actual)": "U_reported",
+        "Expanded U (reported k)": "U_reported",
     }
     delta_error_mode = delta_error_by_label.get(delta_error_choice, "2SE")
 
     delta_uncertainty_overrides = None
+    uncertainty_samples = []
     if delta_error_mode == "U_reported":
         uncertainty_samples = _samples_eligible_for_reported_uncertainty_bars(samples, state)
         delta_uncertainty_overrides = build_cached_runtime_uncertainty_map(
@@ -1018,6 +1135,12 @@ def _render_delta_overview(
             profile_defaults=getattr(state, "uncertainty_profile_defaults", None),
         )
 
+    delta_metrics = build_delta_metrics(
+        samples,
+        ratio_name,
+        delta_overrides=delta_overrides,
+        uncertainty_overrides=delta_uncertainty_overrides,
+    )
     fig = create_delta_overview_chart(
         samples,
         ratio_name,
@@ -1030,6 +1153,7 @@ def _render_delta_overview(
         cycle_ranges=cycle_ranges,
         delta_overrides=delta_overrides,
         uncertainty_overrides=delta_uncertainty_overrides,
+        delta_metrics=delta_metrics,
         height=_RESULTS_OVERVIEW_DISPLAY_HEIGHT,
         reference_name=reference_name,
         x_axis_mode=x_axis_mode,
@@ -1038,11 +1162,15 @@ def _render_delta_overview(
         fig,
         theme=get_theme(),
         key=f"results_overview_delta_chart_{ratio_name}",
-        filename=f"traceiso_{ratio_name.replace('/', '-')}_delta",
-        display_height=_RESULTS_OVERVIEW_DISPLAY_HEIGHT,
+        filename=chart_export_name(session_export_stem(), ratio_name, "DeltaOverview"),
         export_width=_OVERVIEW_PLOT_EXPORT_WIDTH,
         export_height=_OVERVIEW_PLOT_EXPORT_HEIGHT,
+        large_single_view_text=False,
     )
+    if delta_error_mode == "U_reported":
+        caption = _reported_delta_u_caption(delta_metrics, uncertainty_samples)
+        if caption:
+            st.caption(caption)
 
 
 def _render_intensity_overview(
@@ -1183,14 +1311,18 @@ def _render_intensity_overview(
         showgrid=False,
         zeroline=False,
     )
+    if separate_blank_panel:
+        # One "Run order" title, under the bottom (blank) panel; on the top
+        # panel it would sit over the blank points (UI/UX small defects C2).
+        fig.update_xaxes(title_text="", row=1, col=1)
     _render_results_figure(
         fig,
         theme=theme,
         key=f"results_intensity_overview_{selected_isotope}",
-        filename=f"traceiso_{selected_isotope.replace('/', '-')}_intensity_overview",
-        display_height=_RESULTS_OVERVIEW_DISPLAY_HEIGHT,
+        filename=chart_export_name(session_export_stem(), selected_isotope, "IntensityOverview"),
         export_width=_OVERVIEW_PLOT_EXPORT_WIDTH,
         export_height=_OVERVIEW_PLOT_EXPORT_HEIGHT,
+        large_single_view_text=False,
     )
 
 
@@ -1328,9 +1460,8 @@ def _render_rsd_comparison(
         fig,
         theme=get_theme(),
         key=f"dist_rsd_{ratio_name}",
-        filename=f"traceiso_{ratio_name.replace('/', '-')}_precision",
+        filename=chart_export_name(session_export_stem(), ratio_name, "PrecisionComparison"),
         precision_export=True,
-        display_height=int(fig.layout.height or _RESULTS_OVERVIEW_DISPLAY_HEIGHT),
         export_width=_OVERVIEW_PLOT_EXPORT_WIDTH,
         export_height=_OVERVIEW_PLOT_EXPORT_HEIGHT,
     )
@@ -1378,7 +1509,7 @@ def _render_summary_plot_section(
     error_mode_by_label = {
         "2 SE": "2SE",
         "2 SD": "2SD",
-        "Reported U (k = actual)": "U_reported",
+        "Expanded U (reported k)": "U_reported",
     }
 
     available_types = sorted({s.sample_type.upper() for s in samples})
@@ -1414,18 +1545,9 @@ def _render_summary_plot_section(
             help="Show or hide sample-type legend entries in the original plot without hiding data.",
         )
     with col_certified:
-        crm_overlay = _get_certified_overlay(plot_ratio)
-        certified_value, certified_uncertainty = _render_manual_certified_controls(
+        certified_value, certified_uncertainty, crm_overlay = _render_certified_ratio_controls(
             f"summary_certified_ratio_v2_{plot_ratio}",
-            checkbox_label="Show certified value",
-            value_label="Certified value",
-            uncertainty_label=_certified_uncertainty_label(crm_overlay),
-            value_format="%.6f",
-            default_value=crm_overlay.value if crm_overlay else None,
-            default_uncertainty=(
-                crm_overlay.band_uncertainty if crm_overlay else None
-            ),
-            uncertainty_help=_certified_overlay_help(crm_overlay),
+            plot_ratio,
         )
 
     candidate_samples = [
@@ -1554,12 +1676,12 @@ def _render_summary_plot_section(
             fig,
             theme=theme,
             key=f"results_summary_plot_{plot_ratio}{suffix}",
-            filename=f"traceiso_{plot_ratio.replace('/', '-')}_summary{suffix}",
-            display_height=_RESULTS_SELECTED_DISPLAY_HEIGHT,
+            filename=chart_export_name(
+                session_export_stem(), plot_ratio, "Summary", "Groups" if grouped else None,
+            ),
             export_width=_SELECTED_PLOT_EXPORT_WIDTH,
             export_height=_SELECTED_PLOT_EXPORT_HEIGHT,
             publication=publication if grouped else None,
-            single_view=True,
             outside_title=format_isotope_label(plot_ratio),
         )
 
@@ -1567,7 +1689,7 @@ def _render_summary_plot_section(
 
     state = get_state()
     if _delta_enabled(state):
-        from ui.components.stats_charts import create_delta_overview_chart
+        from ui.components.stats_charts import build_delta_metrics, create_delta_overview_chart
 
         delta_zero_col, delta_certified_col = st.columns([1, 3])
         with delta_zero_col:
@@ -1587,6 +1709,12 @@ def _render_summary_plot_section(
             )
 
         def render_delta(plot_samples, *, grouped=False):
+            delta_metrics = build_delta_metrics(
+                plot_samples,
+                plot_ratio,
+                delta_overrides=delta_overrides,
+                uncertainty_overrides=plot_overrides,
+            )
             delta_fig = create_delta_overview_chart(
                 plot_samples,
                 plot_ratio,
@@ -1599,6 +1727,7 @@ def _render_summary_plot_section(
                 cycle_ranges=cycle_ranges,
                 delta_overrides=delta_overrides,
                 uncertainty_overrides=plot_overrides,
+                delta_metrics=delta_metrics,
                 height=_RESULTS_SELECTED_DISPLAY_HEIGHT,
                 reference_name=_delta_reference_name(state),
                 x_axis_mode=(
@@ -1617,14 +1746,21 @@ def _render_summary_plot_section(
                 delta_fig,
                 theme=theme,
                 key=f"results_summary_delta_plot_{plot_ratio}{suffix}",
-                filename=f"traceiso_{plot_ratio.replace('/', '-')}_delta_summary{suffix}",
-                display_height=_RESULTS_SELECTED_DISPLAY_HEIGHT,
+                filename=chart_export_name(
+                    session_export_stem(), plot_ratio, "DeltaSummary", "Groups" if grouped else None,
+                ),
                 export_width=_SELECTED_PLOT_EXPORT_WIDTH,
                 export_height=_SELECTED_PLOT_EXPORT_HEIGHT,
                 publication=publication if grouped else None,
-                single_view=True,
                 outside_title=format_delta_label(plot_ratio, reference=_delta_reference_name(state)),
             )
+            if error_mode_by_label[error_choice] == "U_reported":
+                caption = _reported_delta_u_caption(
+                    delta_metrics,
+                    _samples_eligible_for_reported_uncertainty_bars(plot_samples, state),
+                )
+                if caption:
+                    st.caption(caption)
 
         render_delta(plot_samples)
 
@@ -1637,7 +1773,7 @@ def _render_summary_plot_section(
     member_ids = {sid for group in groups for sid in group["members"]}
     grouped_samples = [s for s in plot_samples if s.observation_id in member_ids]
     if not grouped_samples:
-        st.info("Add samples to a group to display them here. The sample filters above also apply.")
+        st.info("Add samples to a group. Current sample filters apply.")
         return
     st.caption("Only assigned group members are shown. Ratio, sample filters and error-bar settings follow the plot above.")
     publication = render_group_publication_controls(
@@ -1651,6 +1787,12 @@ def _render_summary_plot_section(
 
 
 
+#: Results subview holding the standards' reproducibility and drift. It shows
+#: values and charts only: no thresholds, pass/fail or blank diagnostics
+#: (owner decision 2026-12-18).
+QC_VIEW = "Quality Control Summary"
+
+
 def _render_qc_dashboard(
     result,
     ratio_name,
@@ -1659,55 +1801,16 @@ def _render_qc_dashboard(
     filter_method="None",
     filter_threshold=DEFAULT_OUTLIER_THRESHOLD_SD,
 ) -> None:
-    """Render the quality control summary."""
+    """Render the Quality Control Summary: the standards' values and charts."""
     from ui.components.qc_panel import render_qc_dashboard
 
-    st.subheader("Quality Control Summary")
-    with st.expander("QC Thresholds (%)", expanded=False):
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            std_repro_threshold = st.number_input(
-                "STD reproducibility",
-                min_value=0.0,
-                value=0.1,
-                step=0.01,
-                key="qc_thr_std_repro",
-            )
-        with col2:
-            assess_blank_ratio_change = st.checkbox(
-                "Assess signed blank ratio change",
-                value=False,
-                key="qc_assess_blank_ratio_change",
-                help="Optional laboratory criterion; absolute magnitude is assessed while the sign remains displayed.",
-            )
-            blank_contribution_threshold = (
-                st.number_input(
-                    "Ratio-change criterion (%)",
-                    min_value=0.0,
-                    value=0.1,
-                    step=0.01,
-                    key="qc_thr_blank_contrib",
-                )
-                if assess_blank_ratio_change else None
-            )
-        with col3:
-            drift_threshold = st.number_input(
-                "Session drift",
-                min_value=0.0,
-                value=0.1,
-                step=0.01,
-                key="qc_thr_session_drift",
-            )
-
+    st.subheader(QC_VIEW)
     render_qc_dashboard(
         result,
         ratio_name,
         cycle_ranges=cycle_ranges,
         filter_method=filter_method,
         filter_threshold=filter_threshold,
-        std_repro_threshold=std_repro_threshold,
-        blank_contribution_threshold=blank_contribution_threshold,
-        drift_threshold=drift_threshold,
     )
 
 

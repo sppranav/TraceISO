@@ -395,7 +395,7 @@ def _cycle_data(wb, result, cfg=None):
             cell.number_format = "0.0000000000E+00"
 
 
-def _summary(wb, result, cfg, uc, filename, element, contexts):
+def _summary(wb, result, cfg, uc, filename, element, contexts, reference_material=None):
     ws = wb.active
     ws.title = "Summary"
     _header(ws, 1, ["Pb–Tl scientific report", "Session context"])
@@ -447,6 +447,18 @@ def _summary(wb, result, cfg, uc, filename, element, contexts):
                         if pair not in seen:
                             rows.append(pair)
                             seen.add(pair)
+    # The material in force, the selected one or else the element default,
+    # with its certified value for each reported ratio, and the contributors
+    # as the written budgets record them.
+    from file_io.run_information import (
+        contributor_cover_rows, contributor_summary, reference_cover_rows, reference_rows,
+    )
+    # The processing lookup takes the selected material (None: element default).
+    selected = (getattr(cfg, "reference_material", None) if cfg is not None
+                else reference_material) or None
+    rows += reference_cover_rows(
+        reference_rows(element, selected, _ratio_names(result), element_symbol="Pb"))
+    rows += contributor_cover_rows(contributor_summary(result))
     rows.append(("Drift applied", "Yes" if any(layer and layer.key == "drift" for layer, b, reason in contexts.values()) else "No"))
     if _delta_requested(result, cfg):
         rows.append(("Calibrated delta uncertainty", "Not calculated"))
@@ -482,14 +494,17 @@ def _summary(wb, result, cfg, uc, filename, element, contexts):
 
 def export_pb_report(result, *, options=None, cycle_result=None, processing_config=None,
                      uncertainty_config=None, loaded_filename=None, element_config=None,
-                     calibration_freshness=None, provenance=None, include_metadata_sheets=True):
+                     calibration_freshness=None, provenance=None, include_metadata_sheets=True,
+                     reference_material=None):
+    """``reference_material`` is the selected material for the cover (None: the element default)."""
     options = resolve_pb_options(options)
     validate_pb_report(result, processing_config, uncertainty_config, calibration_freshness)
     contexts = _contexts(result, processing_config)
     names = pb_sheet_names(options, has_detail=any(b is not None for layer, b, reason in contexts.values()))
     wb = Workbook()
     wb._traceiso_include_metadata_sheets = include_metadata_sheets
-    _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config, contexts)
+    _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config, contexts,
+             reference_material)
     _results(wb, result, processing_config, uncertainty_config, contexts)
     if "Budget_Detail" in names:
         _detail(wb, result, uncertainty_config, contexts)

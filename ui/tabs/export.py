@@ -18,11 +18,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import streamlit as st
 
-from config.constants import APP_VERSION
 from domain.corrections.blank import _compute_ratios
 from domain.models import CycleData, ProcessingResult, Sample
 from domain.ratio_utils import normalize_ratio_token
-from domain.uncertainty.scope import CROSS_RATIO_INDEPENDENCE_NOTE
+from domain.uncertainty.scope import cross_ratio_note_for_engine
 from ui.state import get_state
 from ui.utils import format_isotope_label
 from ui.utils import current_pb_calibration_freshness, get_cycle_ranges, settings_changed_since_processing
@@ -171,7 +170,7 @@ def _render_content_options(export_format: str) -> dict:
         from file_io.excel_writer import EXCEL_LAYOUT_SSB_REPORT, EXCEL_LAYOUT_SR_REPORT, EXCEL_LAYOUT_PB_REPORT
 
         with st.expander("Content Options", expanded=True):
-            st.caption("Always included: Summary, Results. Saved MC evidence is included when present.")
+            st.caption("Summary and Results are always included. Saved Monte Carlo evidence is added when present.")
             detail = st.checkbox(
                 "Include uncertainty detail",
                 value=True,
@@ -196,7 +195,6 @@ def _render_content_options(export_format: str) -> dict:
             "include_raw_sheet": False,
             "excel_layout": EXCEL_LAYOUT_PB_REPORT if pb_report else EXCEL_LAYOUT_SR_REPORT if sr_report else EXCEL_LAYOUT_SSB_REPORT,
             "contributor_profile_scope": "used",
-            "csv_variant": "complete",
         }
     with st.expander("Content Options", expanded=True):
         col1, col2 = st.columns(2)
@@ -213,7 +211,7 @@ def _render_content_options(export_format: str) -> dict:
                 "Uncertainty budgets",
                 value=True,
                 key="export_include_uncertainty",
-                help=CROSS_RATIO_INDEPENDENCE_NOTE,
+                help=_scope_note_for_session(),
             )
             include_raw = st.checkbox(
                 (
@@ -240,20 +238,40 @@ def _render_content_options(export_format: str) -> dict:
                 disabled=(export_format != "excel"),
                 help="Excel only.",
             )
-            include_cycle_data = st.checkbox(
-                "Per-sample audit cycle sheets (large)",
-                value=False,
-                key="export_include_cycles",
-                disabled=(export_format == "csv"),
-                help=(
+            # In JSON the same option writes per-cycle values into every
+            # sample record, blanks included; it makes no sheets.
+            # UI/UX small defects F4: for CSV the disabled option names what it
+            # is and where it exists, not workbook sheets.
+            if export_format == "json":
+                cycle_label = "Include per-cycle measurements"
+                cycle_help = (
+                    "Writes each observation's recorded cycle values into its sample "
+                    "record: the intensities, and the per-cycle ratios of the raw and "
+                    "corrected summaries you include. Blank observations with recorded "
+                    "cycles are included. The file can become large."
+                )
+            elif export_format == "csv":
+                cycle_label = CSV_CYCLE_DATA_LABEL
+                cycle_help = (
+                    "The CSV has one row per run and ratio. Per-cycle data are "
+                    "written only to Excel (audit sheets) and JSON."
+                )
+            else:
+                cycle_label = "Per-sample audit cycle sheets (large)"
+                cycle_help = (
                     "Include one audit-oriented per-sample sheet with measured values "
                     "and accepted/excluded status for every series. Blank observations "
                     "are not included; intensities are in volts (V). CSV does not "
                     "include cycle data."
-                ),
+                )
+            include_cycle_data = st.checkbox(
+                cycle_label,
+                value=False,
+                key="export_include_cycles",
+                disabled=(export_format == "csv"),
+                help=cycle_help,
             )
 
-    from file_io.csv_writer import CSV_VARIANT_COMPACT, CSV_VARIANT_COMPLETE
     from file_io.excel_writer import (
         EXCEL_LAYOUT_ANALYST_REPORT,
         EXCEL_LAYOUT_DIAGNOSTIC,
@@ -269,25 +287,6 @@ def _render_content_options(export_format: str) -> dict:
     include_profile_library = False
     raw_layout_choice = "One stacked sheet"
     layout_choice = _LAYOUT_LABELS[0]
-    csv_variant_choice = _CSV_VARIANT_LABELS[0]
-
-    if export_format == "csv":
-        # U64, designed with U73: the CSV view holds every CSV choice. U73 adds
-        # the "All selected ratios / One ratio" scope beside this selector and
-        # retires the separate Quick CSV panel.
-        csv_variant_choice = st.radio(
-            "CSV content",
-            _CSV_VARIANT_LABELS,
-            horizontal=True,
-            # sticky_: kept across section changes by app_shell's keep-alive sweep.
-            key="sticky_export_csv_variant",
-            help=(
-                "Complete audit CSV: every row repeats the canonical provenance, "
-                "uncertainty-scope and Monte Carlo record JSON. Compact CSV: the same "
-                "rows and scientific columns, with those repeated payloads replaced by "
-                "short identity columns."
-            ),
-        )
 
     if export_format == "excel":
         layout_choice = st.radio(
@@ -410,17 +409,21 @@ def _render_content_options(export_format: str) -> dict:
         "contributor_profile_scope": (
             PROFILE_SCOPE_LIBRARY if include_profile_library else PROFILE_SCOPE_USED
         ),
-        "csv_variant": (
-            CSV_VARIANT_COMPACT
-            if csv_variant_choice == _CSV_VARIANT_LABELS[1]
-            else CSV_VARIANT_COMPLETE
-        ),
     }
 
 
+#: UI/UX small defects F4: the CSV's disabled per-cycle option names where
+#: per-cycle data exist.
+CSV_CYCLE_DATA_LABEL = "Per-cycle data (Excel and JSON only)"
+
 _LAYOUT_LABELS = ["Diagnostic (Results first)", "Analyst report (Reported Results first)"]
-_CSV_VARIANT_LABELS = ["Complete audit CSV", "Compact CSV"]
 _CSV_SCOPE_LABELS = ["All selected ratios", "One ratio"]
+#: The run columns every CSV row carries (``file_io.run_information``).
+_CSV_RUN_COLUMNS_TEXT = "Source file, Software and Export UTC"
+#: Where the ratio selection is made, for messages about an empty selection.
+_RATIO_SELECTION_HINT = (
+    "Select a ratio under **Ratios for review and export** in Session Configuration."
+)
 
 
 def _render_csv_scope_options(result: ProcessingResult) -> dict:
@@ -433,7 +436,8 @@ def _render_csv_scope_options(result: ProcessingResult) -> dict:
     )
     selected_ratio = None
     if scope_choice == _CSV_SCOPE_LABELS[1]:
-        ratio_list = sorted(_collect_export_ratio_names(result))
+        # The ratios the CSV would export: the selected ones, not every stored ratio.
+        ratio_list = sorted(_resolve_export_ratio_names(result, _get_selected_export_ratios()))
         if st.session_state.get("sticky_export_csv_ratio") not in ratio_list:
             st.session_state.pop("sticky_export_csv_ratio", None)
         selected_ratio = st.selectbox(
@@ -448,6 +452,20 @@ def _render_csv_scope_options(result: ProcessingResult) -> dict:
         "csv_scope": "one_ratio" if scope_choice == _CSV_SCOPE_LABELS[1] else "all_selected",
         "csv_ratio": selected_ratio,
     }
+
+
+def _export_ratio_preview_label(ratio_names: List[str], *, has_selection: bool) -> str:
+    """The preview's Ratios line names the ratios (UI/UX small defects F2).
+
+    "⁶Li/⁷Li · ⁷Li/⁶Li" for a selection; "N available" only when no
+    selection exists, followed by the names.
+    """
+    if not ratio_names:
+        return "none selected" if has_selection else "none available"
+    listed = " · ".join(format_isotope_label(name) for name in ratio_names)
+    if has_selection:
+        return listed
+    return f"{len(ratio_names)} available: {listed}"
 
 
 def _render_export_preview(
@@ -469,19 +487,21 @@ def _render_export_preview(
             st.warning(str(exc))
             return
     if export_format == "excel" and options.get("excel_layout") == "traceiso.excel_layout.sr_report.v1":
+        # The runtime budgets fail closed with ValueError (for example an
+        # unassigned CRM uncertainty); show it here, as the Pb branch does,
+        # rather than let it stop the Export tab.
         try:
             _require_current_sr_calibration(result)
             result = _build_runtime_export_result(result)
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             st.warning(str(exc))
             return
     counts = result.count_by_type
     selected_ratios = _get_selected_export_ratios()
     ratio_names = _resolve_export_ratio_names(result, selected_ratios)
-    if _has_selected_ratio_selection(state):
-        ratio_count_label = f"{len(ratio_names)} selected"
-    else:
-        ratio_count_label = f"{len(ratio_names)} available"
+    ratio_count_label = _export_ratio_preview_label(
+        ratio_names, has_selection=_has_selected_ratio_selection(state)
+    )
 
     count_str = ", ".join(f"{v} {k}" for k, v in sorted(counts.items()))
 
@@ -564,14 +584,6 @@ def _render_export_preview(
                 st.caption(reason)
 
     elif export_format == "json":
-        sections = [
-            "export_info",
-            "element",
-            "sample_counts",
-            "warnings",
-            "quality_metrics",
-            "samples",
-        ]
         ratio_layers = []
         if options["include_raw"]:
             ratio_layers.append("raw")
@@ -586,15 +598,19 @@ def _render_export_preview(
             f"- **Samples:** {len(result.samples)} ({count_str})"
         )
         with st.expander("JSON schema details", expanded=False):
-            st.caption(f"Top-level keys: {', '.join(sections)}")
+            # The keys every file has, and the one that depends on the export.
+            st.caption("Top-level keys in every file: " + ", ".join(_JSON_ALWAYS_KEYS) + ".")
+            st.caption(
+                "Present only when uncertainty budgets are included and at least one "
+                "budget is exported: uncertainty_scope."
+            )
+            st.caption(
+                "With budgets, reprod_results holds each standard-repeatability record "
+                "once; a budget names its record by reprod_result_id."
+            )
 
     elif export_format == "csv":
-        compact = options.get("csv_variant") == "compact"
-        content = (
-            "compact — canonical JSON payloads replaced by identity columns"
-            if compact
-            else "complete audit — canonical provenance, scope and MC record JSON on every row"
-        )
+        content = f"Results, with the run columns {_CSV_RUN_COLUMNS_TEXT} on each row"
         scope = (
             f"one ratio ({format_isotope_label(options['csv_ratio'])})"
             if options.get("csv_scope") == "one_ratio" and options.get("csv_ratio")
@@ -610,6 +626,14 @@ def _render_export_preview(
             f"- **Ratios:** {ratio_count_label}\n"
             f"- **Samples:** {len(result.samples)} ({count_str})"
         )
+
+#: Top-level keys of every JSON export from this tab, which always supplies
+#: run information (file_io/json_writer.py:_serialize_result).
+_JSON_ALWAYS_KEYS = (
+    "export_info", "element", "sample_counts", "warnings", "quality_metrics", "samples",
+    "run_information",
+)
+
 
 def _has_selected_excel_content(options: dict) -> bool:
     """Return whether the current Excel options would produce a real sheet."""
@@ -665,14 +689,16 @@ def _render_download_button(
     with col2:
         if export_format == "csv":
             one_ratio = options.get("csv_scope") == "one_ratio"
+            # A CSV without a ratio has no rows; it is not prepared.
             if one_ratio and not options.get("csv_ratio"):
-                st.warning("No ratio is available for the one-ratio CSV.")
+                st.warning("There is no eligible ratio for the one-ratio CSV. " + _RATIO_SELECTION_HINT)
                 return
-            compact = options.get("csv_variant") == "compact"
+            if not one_ratio and _has_selected_ratio_selection(state) and not _get_selected_export_ratios():
+                st.session_state.pop(_PREPARED_EXPORT_KEY, None)
+                st.warning("No ratio is selected, so the CSV would have no rows. " + _RATIO_SELECTION_HINT)
+                return
             selected_ratio = options.get("csv_ratio")
-            suffix = "_compact" if compact else ""
-            if one_ratio and selected_ratio:
-                suffix = f"_{selected_ratio.replace('/', '_')}{suffix}"
+            suffix = f"_{selected_ratio.replace('/', '_')}" if one_ratio and selected_ratio else ""
             filename = _generate_filename("csv", suffix=suffix)
 
         if st.button(
@@ -808,7 +834,6 @@ def _generate_excel(result, options: dict, processing_config) -> BytesIO:
         "include_raw_sheet": options.get("include_raw_sheet", True),
         "corrected_label": "Corrected",
         "contributor_profiles": getattr(state, "uncertainty_profiles", None),
-        "provenance": _build_provenance(result),
         "include_metadata_sheets": False,
     }
     if "excel_layout" in options:
@@ -833,6 +858,9 @@ def _generate_excel(result, options: dict, processing_config) -> BytesIO:
         )
         kwargs["element_config"] = getattr(state, "element_config", None)
         kwargs["processing_config"] = processing_config
+        # The report's processing checks read the stored processed result,
+        # which keeps every ratio; ``result`` holds only the selected ones.
+        kwargs["validation_result"] = getattr(state, "result", None) or result
         if options.get("include_cycle_data", False):
             cycle_result = _build_sr_cycle_export_result(state.result)
             kwargs["cycle_result"] = _filter_cycle_result_to_report_ratios(cycle_result, result)
@@ -856,13 +884,31 @@ def _generate_excel(result, options: dict, processing_config) -> BytesIO:
         kwargs["contributor_profile_scope"] = options["contributor_profile_scope"]
     if options["include_parameters"]:
         kwargs["processing_config"] = processing_config
+    # The cover's certified values come from the session's reference material
+    # whether or not the settings section is included.
+    kwargs["reference_material"] = _session_reference_material(
+        getattr(state, "element_config", None), processing_config
+    )
 
-    # Pass uncertainty config for provenance metadata
+    # The uncertainty settings for the covers' coverage rows.
     uncertainty_config = getattr(state, "uncertainty_config", None)
     if uncertainty_config is not None:
         kwargs["uncertainty_config"] = uncertainty_config
 
     return export_to_excel(result, **kwargs)
+
+
+def _session_reference_material(element_config, processing_config) -> Optional[str]:
+    """The reference material in force: the selected one, else the element's.
+
+    Same precedence as the pipeline's certified-value resolution; None
+    leaves the writer to resolve the default.
+    """
+    return (
+        getattr(processing_config, "reference_material", None)
+        or getattr(element_config, "reference_material", None)
+        or None
+    )
 
 
 def _bounded_session_cache(key: str) -> OrderedDict:
@@ -892,6 +938,9 @@ def _get_cached_export_payload(
     from ui.runtime_budget_cache import _freeze_for_cache, _processing_config_token
 
     _require_current_pb_calibration(get_state())
+    # Checked against the processed result before the cache, as the runtime
+    # build is, so bytes keyed on a changed standard window are never served.
+    _require_current_sr_calibration(getattr(get_state(), "result", None) or result)
     cache = _bounded_session_cache(_EXPORT_PAYLOAD_CACHE_KEY)
     cache_key = (
         _runtime_export_input_token(get_state(), result),
@@ -915,7 +964,6 @@ def _get_cached_export_payload(
             result,
             options["csv_ratio"],
             include_uncertainty=options["include_uncertainty"],
-            variant=options.get("csv_variant", "complete"),
         )
     else:
         raise ValueError(f"Unsupported export format: {export_format!r}")
@@ -924,201 +972,24 @@ def _get_cached_export_payload(
     return payload
 
 
-def _reference_evidence(element_symbol: str, element_config, processing_config):
-    """Return (record IDs, resolved contents) for every reference in force.
+def _build_run_information(result: ProcessingResult) -> Dict[str, Any]:
+    """The basic run information every download carries once.
 
-    A033: a record ID names which certificate an analysis used, not what that
-    certificate said, and a managed certificate is editable under an unchanged
-    ID. The resolved numbers travel beside the IDs so an edited value moves the
-    digest. A032/A033: when no reference material is selected the pipeline
-    resolves the element default, so provenance resolves it too instead of
-    writing an empty list.
+    The certified values use the processing run's lookup: the selected
+    material, or the element default when none is selected.
     """
-    from config.constants import SR_GEOREM_REFERENCE_MATERIAL
-    from config.reference_materials import get_crm_records, resolved_reference_snapshot
-
-    contents: Dict[str, Any] = {}
-    crm_ids: list = []
-    if not element_symbol or element_symbol == "unknown":
-        return crm_ids, contents
-
-    selected = (
-        getattr(processing_config, "reference_material", None)
-        or getattr(element_config, "reference_material", None)
-        or ""
-    )
-    roles = [("selected", str(selected))] if selected else []
-    if element_symbol == "Sr":
-        roles.append(("sr_ref_value", SR_GEOREM_REFERENCE_MATERIAL))
-
-    for role, name in roles:
-        if not name:
-            continue
-        snapshot = resolved_reference_snapshot(element_symbol, name)
-        contents[role] = {
-            "material_name": name,
-            "rows": [list(row) for row in snapshot],
-        }
-        if role == "selected":
-            crm_ids = [
-                item.record_id
-                for item in get_crm_records(element_symbol, name)
-                if item.record_id
-            ]
-    return crm_ids, contents
-
-
-def _finite_or_label(value) -> Any:
-    """JSON-safe degrees of freedom: infinity is a label, not a number."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if number == float("inf"):
-        return "inf"
-    if number != number:
-        return "nan"
-    return number
-
-
-def _custom_contributor_evidence(library) -> Dict[str, Any]:
-    """Serialize the user-defined contributor definitions in force.
-
-    A032: these arrive through the custom-contributor library, not through
-    either configuration dataclass, and they carry a magnitude, a type, a
-    degrees-of-freedom value and a probability distribution that all change
-    the reported number.
-    """
-    out: Dict[str, Any] = {}
-    for element, definitions in sorted((library or {}).items(), key=lambda kv: str(kv[0])):
-        rows = []
-        for item in definitions:
-            rows.append({
-                "name": getattr(item, "name", ""),
-                "display_name": getattr(item, "display_name", ""),
-                "element_symbol": getattr(item, "element_symbol", ""),
-                "u_rel_permil": float(getattr(item, "u_rel_permil", 0.0) or 0.0),
-                "type_ab": getattr(item, "type_ab", ""),
-                "degrees_of_freedom": _finite_or_label(
-                    getattr(item, "degrees_of_freedom", float("inf"))
-                ),
-                "distribution": getattr(item, "distribution", ""),
-                "reference": getattr(item, "reference", ""),
-                "enabled": bool(getattr(item, "enabled", True)),
-            })
-        out[str(element)] = sorted(rows, key=lambda row: str(row["name"]))
-    return out
-
-
-def _sample_applicability_evidence(samples) -> Dict[str, Any]:
-    """Per-observation contributor applicability, as the engines resolve it.
-
-    A032: the assigned profile, explicit per-contributor overrides, opted-in
-    custom terms and any sample-specific numerical inputs all live in
-    ``sample.metadata`` and all move the reported uncertainty. Keyed by
-    observation ID, because a name and a run number both repeat.
-    """
-    from domain.uncertainty.contributors import SampleContributorApplicability
-
-    out: Dict[str, Any] = {}
-    for sample in samples or []:
-        raw = (getattr(sample, "metadata", {}) or {}).get("uncertainty_contributors")
-        applicability = SampleContributorApplicability.from_sample(sample)
-        entry: Dict[str, Any] = {
-            "name": getattr(sample, "name", ""),
-            "run_number": int(getattr(sample, "run_number", 0) or 0),
-            "profile": applicability.profile,
-            "overrides": dict(sorted(applicability.overrides.items())),
-            "custom_enabled": sorted(applicability.custom_enabled),
-        }
-        # Sample-specific numerical inputs (for example the Sr QC-bias and
-        # digestion values) live in the same metadata block and are consumed
-        # directly by the engines.
-        if isinstance(raw, dict):
-            for key, value in sorted(raw.items()):
-                if key in {"profile", "source", "overrides", "custom_enabled", "note"}:
-                    continue
-                entry[str(key)] = value
-        out[str(getattr(sample, "observation_id", "") or entry["name"])] = entry
-    return out
-
-
-def _build_provenance(result: Optional[ProcessingResult] = None) -> Dict:
-    """Build the one typed provenance object shared by every exporter."""
-    from config.effective_configuration import build_effective_configuration
-    from config.settings import ProcessingConfig, UncertaintyConfig
-    from domain.provenance import AnalysisProvenance, dependency_versions, utc_now
-    from domain.uncertainty.contributors import normalize_profile_defaults
+    from file_io.run_information import run_information
 
     state = get_state()
-    processing_config = getattr(state, "processing_config", None) or ProcessingConfig()
-    uncertainty_config = getattr(state, "uncertainty_config", None) or UncertaintyConfig(enabled=False)
-    element_config = getattr(state, "element_config", None)
-    element_symbol = getattr(element_config, "symbol", None) or getattr(result, "element_symbol", "") or "unknown"
-    crm_ids, reference_contents = _reference_evidence(
-        element_symbol, element_config, processing_config
-    )
-    samples = result.samples if result is not None else (getattr(state, "samples", None) or [])
-    cycle_windows = get_cycle_ranges(state)
-    rejection_settings = {
-        "filter_method": processing_config.filter_method,
-        "filter_threshold": processing_config.filter_threshold,
-        "post_ssb_enabled": processing_config.enable_post_ssb_outliers,
-        "post_ssb_threshold": processing_config.post_ssb_outlier_threshold,
-    }
-    from config.scientific_identity import scientific_configuration
-    effective = build_effective_configuration(
-        workflow_id="interactive-session",
-        element=element_symbol,
+    processing_config = getattr(state, "processing_config", None)
+    return run_information(
+        result,
+        loaded_filename=getattr(state, "loaded_file", None),
         processing_config=processing_config,
-        uncertainty_config=uncertainty_config,
-        crm_record_ids=tuple(sorted(crm_ids)),
-        reference_contents=reference_contents,
-        scientific_inputs={
-            "runtime": scientific_configuration(element_config),
-            "stored_processing": (getattr(result, "quality_metrics", {}) or {}).get(
-                "processing_scientific_identity", {"status": "unknown_legacy"}),
-        },
-        sample_overrides=_sample_applicability_evidence(samples),
-        custom_contributor_definitions=_custom_contributor_evidence(
-            getattr(state, "custom_contributor_library", None)
-        ),
-        profile_defaults={
-            str(name): dict(sorted(defaults.items()))
-            for name, defaults in normalize_profile_defaults(
-                getattr(state, "uncertainty_profile_defaults", None)
-            ).items()
-        },
-        cycle_windows=cycle_windows,
-        rejection_settings=rejection_settings,
+        uncertainty_config=getattr(state, "uncertainty_config", None),
+        element_config=getattr(state, "element_config", None),
+        reference_material=getattr(processing_config, "reference_material", None) or None,
     )
-    masks = {}
-    for sample in samples:
-        layer = sample.corrected_ratios or sample.ratios
-        masks[str(sample.observation_id)] = {
-            ratio: data.mask.astype(bool).tolist()
-            for ratio, data in sorted(layer.items())
-        }
-    from config.software_identity import software_identity
-    implementation = software_identity()
-    return AnalysisProvenance(
-        created_utc=utc_now(),
-        software_version=APP_VERSION,
-        software_commit=implementation['commit'],
-        software_dirty=implementation['dirty'],
-        software_identity=implementation,
-        source_filename=getattr(state, "loaded_file", None) or "",
-        input_sha256=getattr(state, "file_hash", None) or "",
-        effective_configuration_sha256=effective.sha256,
-        effective_configuration=effective.to_dict(),
-        crm_record_ids=tuple(sorted(crm_ids)),
-        dependencies=dependency_versions(),
-        rng={"bit_generator": "PCG64", "seed": None},
-        cycle_masks=masks,
-        cycle_windows=cycle_windows,
-        rejection_settings=rejection_settings,
-        warnings=tuple(result.warnings if result is not None else ()),
-    ).to_dict()
 
 
 def _generate_json(result, options: dict) -> str:
@@ -1131,8 +1002,8 @@ def _generate_json(result, options: dict) -> str:
         include_corrected=options["include_corrected"],
         include_uncertainty=options["include_uncertainty"],
         include_cycle_data=options["include_cycle_data"],
-        provenance=_build_provenance(result),
         uncertainty_config=getattr(get_state(), "uncertainty_config", None),
+        run_information=_build_run_information(result),
     )
 
 
@@ -1142,13 +1013,15 @@ def _generate_csv(result, options: dict) -> bytes:
 
     selected_ratios = _get_selected_export_ratios()
     ratio_names = _resolve_export_ratio_names(result, selected_ratios)
+    if not ratio_names:
+        # The writer would return no header and no row.
+        raise ValueError("No ratio is selected for the CSV export; select at least one ratio.")
     csv_text = export_to_csv(
         result,
         ratio_names=ratio_names,
         include_uncertainty=options["include_uncertainty"],
         uncertainty_config=getattr(get_state(), "uncertainty_config", None),
-        provenance=_build_provenance(result),
-        variant=options.get("csv_variant", "complete"),
+        run_information=_build_run_information(result),
     )
     return csv_text.encode("utf-8-sig")
 
@@ -1158,7 +1031,6 @@ def _generate_csv_for_ratio(
     ratio_name: str,
     *,
     include_uncertainty: bool = True,
-    variant: str = "complete",
 ) -> bytes:
     """Generate one-ratio CSV from the prepared runtime-mask copy."""
     from file_io.csv_writer import export_to_csv
@@ -1168,8 +1040,7 @@ def _generate_csv_for_ratio(
         ratio_name=ratio_name,
         include_uncertainty=include_uncertainty,
         uncertainty_config=getattr(get_state(), "uncertainty_config", None),
-        provenance=_build_provenance(result),
-        variant=variant,
+        run_information=_build_run_information(result),
     )
     return csv_text.encode("utf-8-sig")
 
@@ -1574,6 +1445,8 @@ def _build_runtime_export_result(
     """Return cached runtime export data for the current session window."""
     state = get_state()
     _require_current_pb_calibration(state)
+    # Before the cache: a narrowed standard window must not reach a cached copy.
+    _require_current_sr_calibration(result)
     cache = _bounded_session_cache(_RUNTIME_EXPORT_CACHE_KEY)
     cache_key = _runtime_export_input_token(state, result)
     if cache_key in cache:
@@ -1821,6 +1694,28 @@ def _build_pb_cycle_export_result(result):
     _fold_runtime_masks_into_export_samples(out.samples, cycle_ranges=_get_cycle_ranges_for_export(),
         filter_method=cfg.filter_method, filter_threshold=cfg.get_active_filter_threshold())
     return out
+
+
+def _scope_note_for_session() -> str:
+    """The budget scope note for this session's engine (UI/UX small defects D7).
+
+    Help text only: the exported files keep the full
+    ``CROSS_RATIO_INDEPENDENCE_NOTE`` through the scope payload.
+    """
+    state = get_state()
+    element_config = getattr(state, "element_config", None)
+    uncertainty_config = getattr(state, "uncertainty_config", None)
+    resolve = getattr(uncertainty_config, "resolve_engine", None)
+    engine = None
+    if element_config is not None and callable(resolve):
+        try:
+            engine = resolve(
+                element_config.symbol,
+                processing_config=getattr(state, "processing_config", None),
+            )
+        except Exception:  # noqa: BLE001 - help text must not break the tab
+            engine = None
+    return cross_ratio_note_for_engine(engine)
 
 
 def _is_pb_tl_excel_report(element_config, processing_config, uncertainty_config) -> bool:

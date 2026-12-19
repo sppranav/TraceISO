@@ -340,6 +340,42 @@ class UncertaintyBudget:
         }
 
 
+# Ratio layers that can define a run's cycle count when it has no intensities
+# (see ``exclusion_cycle_count``).
+_CYCLE_COUNT_RATIO_LAYERS = (
+    "ratios",
+    "blank_corrected_ratios",
+    "corrected_ratios",
+    "iif_corrected_ratios",
+    "interference_corrected_ratios",
+    "drift_corrected_ratios",
+    "sr_standard_corrected_ratios",
+    "pb_standard_corrected_ratios",
+)
+
+
+def exclusion_cycle_count(sample: "Sample") -> int:
+    """Cycle count for manual exclusions, masks and cycle windows.
+
+    Equal to ``sample.n_cycles`` whenever the run has an intensity channel. A
+    run recorded with ratios only has ``n_cycles == 0``; for it this falls back
+    to the longest ratio series, so 1-based cycle numbers still map onto its
+    ratio masks. ``n_cycles`` itself is unchanged because exports and reports
+    read it.
+    """
+    n_cycles = int(sample.n_cycles)
+    if n_cycles > 0:
+        return n_cycles
+    return max(
+        (
+            int(data.n_total)
+            for layer in _CYCLE_COUNT_RATIO_LAYERS
+            for data in (getattr(sample, layer, None) or {}).values()
+        ),
+        default=0,
+    )
+
+
 def new_observation_id() -> str:
     """Mint a fresh session-scoped observation identifier."""
     return f"obs-{uuid4().hex}"

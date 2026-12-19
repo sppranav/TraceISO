@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
@@ -27,7 +26,6 @@ from domain.uncertainty.mc_result import (
 from domain.uncertainty.scope import (
     budget_scope_label,
     budget_scope_note,
-    canonical_uncertainty_scope_json,
     is_invalid_budget_scope,
     uncertainty_scope_payload,
 )
@@ -37,8 +35,7 @@ from file_io.sanitize import (
     sanitize_spreadsheet_text,
     summarize_budget_state,
 )
-from domain.provenance import canonical_provenance_json, normalize_provenance
-from file_io.report_formatting import report_uncertainty
+from file_io.run_information import csv_run_columns
 
 
 # All column keys for a full CSV export.
@@ -66,18 +63,23 @@ _ALL_COLUMNS: Set[str] = {
 
 _BASE_COLUMNS = ["Sample", "Type", "Run Number", "Ratio", "Layer"]
 
-#: CSV variants (U64). The complete audit CSV repeats the canonical provenance
-#: and uncertainty-scope JSON, and each Monte Carlo canonical record, on every
-#: row, so any single row is self-describing. The compact CSV carries the same
-#: rows, scientific columns and values, and replaces those repeated payloads
-#: with short identity columns; its canonical evidence lives in the complete CSV
-#: or the JSON export.
-CSV_VARIANT_COMPLETE = "complete"
-CSV_VARIANT_COMPACT = "compact"
-CSV_VARIANTS = (CSV_VARIANT_COMPLETE, CSV_VARIANT_COMPACT)
-_PROVENANCE_JSON_COLUMN = "TraceISO Provenance (JSON)"
-_SCOPE_JSON_COLUMN = "TraceISO Uncertainty Scope (JSON)"
-_MC_RECORD_JSON_COLUMN = "MC Canonical Record (JSON)"
+#: One CSV (necessity review N5-1). Each row carries short run columns
+#: (source file, software, export time) from ``file_io.run_information`` and,
+#: with budgets, the uncertainty-scope schema name. No JSON payload is
+#: repeated on the rows: the full Monte Carlo records are in the JSON export.
+_SCOPE_SCHEMA_COLUMN = "Uncertainty scope schema"
+
+#: The budget's contributor state in words (owner decision 6, 2026-12-14). The
+#: codes come from ``summarize_budget_state``, which the general Excel layout
+#: still shows as codes; an invalid-scope label is written unchanged.
+_BUDGET_STATE_COLUMN = "Budget state"
+_BUDGET_STATE_TEXT = {
+    "ACTIVE": "All contributors included",
+    "BY GLOBAL DESIGN": "Some contributors switched off in settings",
+    "BY SAMPLE DESIGN": "Some contributors switched off for this observation",
+    "MISSING DATA": "Some contributors could not be evaluated",
+    "INCOMPLETE COVERAGE": "Incomplete coverage: a contributor has no approved model",
+}
 
 #: Format token used in the ``engine_b_mc.exported`` lifecycle record. It is a
 #: fixed word, never a filename or a path.
@@ -154,10 +156,6 @@ _MC_COLUMNS: List[str] = [
     "MC u_c (GUM)",
     "MC U (GUM expanded)",
     "MC Coverage Factor k",
-    # Exact, complete schema payload. The flattened columns above remain
-    # convenient for analysis; this column makes CSV a lossless interchange
-    # format for RNG/config/input/software and transform provenance too.
-    "MC Canonical Record (JSON)",
 ]
 
 
@@ -171,12 +169,13 @@ def export_to_csv(
     filter_method: str = "None",
     filter_threshold: float = DEFAULT_OUTLIER_THRESHOLD_SD,
     uncertainty_config: Optional[object] = None,
-    provenance: Optional[Mapping[str, Any]] = None,
-    variant: str = CSV_VARIANT_COMPLETE,
+    run_information: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Export a ProcessingResult summary table as a CSV string."""
-    if variant not in CSV_VARIANTS:
-        raise ValueError(f"Unknown CSV variant {variant!r}; expected one of {CSV_VARIANTS}")
+    """Export a ProcessingResult summary table as a CSV string.
+
+    ``run_information`` (``file_io.run_information.run_information``) adds the
+    Source file, Software and Export UTC columns to every row.
+    """
     samples = result.samples
     if not samples:
         return ""
@@ -211,21 +210,12 @@ def export_to_csv(
         uncertainty_config=uncertainty_config,
     )
     has_budgets = include_uncertainty and any(sample.uncertainty for sample in samples)
-    if variant == CSV_VARIANT_COMPACT:
-        df = df.drop(columns=[_MC_RECORD_JSON_COLUMN], errors="ignore")
-        if provenance is not None:
-            digest = normalize_provenance(provenance).get("effective_configuration_sha256")
-            if digest:
-                df["Effective configuration SHA-256"] = sanitize_spreadsheet_text(str(digest))
-        if has_budgets:
-            scope = uncertainty_scope_payload()
-            df["Uncertainty scope schema"] = f"{scope['schema_name']} v{scope['schema_version']}"
-    else:
-        if provenance is not None:
-            canonical = canonical_provenance_json(normalize_provenance(provenance))
-            df[_PROVENANCE_JSON_COLUMN] = canonical
-        if has_budgets:
-            df[_SCOPE_JSON_COLUMN] = canonical_uncertainty_scope_json()
+    if has_budgets:
+        scope = uncertainty_scope_payload()
+        df[_SCOPE_SCHEMA_COLUMN] = f"{scope['schema_name']} v{scope['schema_version']}"
+    if run_information is not None:
+        for column, value in csv_run_columns(run_information).items():
+            df[column] = sanitize_spreadsheet_text(value)
     if include_mc:
         log_mc_results_exported(samples, export_format=_MC_EXPORT_FORMAT)
     try:
@@ -379,7 +369,9 @@ def _build_dataframe(
                 if ssb_data and "k_factor" in ssb_data:
                     row["K-factor"] = ssb_data["k_factor"]
 
-            # Uncertainty - rounded UP per GUM section 7.2.6 (ceiling, not nearest).
+            # Uncertainty at full precision (owner decision 1b, 2026-12-14): the
+            # CSV is the file reused by scripts, like the mean beside it. The
+            # Excel report applies the reporting rule (two figures, rounded up).
             if sample.uncertainty and ratio_name in sample.uncertainty:
                 budget = sample.uncertainty[ratio_name]
                 invalid_scope = is_invalid_budget_scope(budget)
@@ -387,18 +379,16 @@ def _build_dataframe(
                     if "budget_note" in columns:
                         row["Budget Note"] = budget_scope_note(budget)
                     if "budget_state" in columns:
-                        row["State"] = budget_scope_label(budget)
+                        row[_BUDGET_STATE_COLUMN] = budget_scope_label(budget)
                 else:
                     if "u_combined" in columns:
-                        row[_U_COMBINED_COLUMN] = report_uncertainty(
-                            budget.u_combined_abs
-                        )
+                        row[_U_COMBINED_COLUMN] = budget.u_combined_abs
                     if "u_expanded" in columns:
-                        row[_U_EXPANDED_COLUMN] = report_uncertainty(budget.expanded_abs)
+                        row[_U_EXPANDED_COLUMN] = budget.expanded_abs
                     if "u_c_permil" in columns:
-                        row["u_c (permil)"] = report_uncertainty(budget.u_combined_rel_permil)
+                        row["u_c (permil)"] = budget.u_combined_rel_permil
                     if "u_exp_permil" in columns:
-                        row["U (permil)"] = report_uncertainty(budget.expanded_rel_permil)
+                        row["U (permil)"] = budget.expanded_rel_permil
                     if "k_coverage" in columns:
                         row["k"] = budget.coverage_factor_k
                     if "dominant" in columns:
@@ -407,7 +397,8 @@ def _build_dataframe(
                     if "budget_note" in columns:
                         row["Budget Note"] = _build_budget_note(budget)
                 if "budget_state" in columns and not invalid_scope:
-                    row["State"] = summarize_budget_state(budget)
+                    state = summarize_budget_state(budget)
+                    row[_BUDGET_STATE_COLUMN] = _BUDGET_STATE_TEXT.get(state, state)
 
             _add_calibrated_delta_columns(row, sample, ratio_name, selection, columns)
 
@@ -487,9 +478,6 @@ def _add_mc_columns(
         row["MC U (GUM expanded)"] = record.gum_u_expanded
     if record.gum_coverage_factor_k is not None:
         row["MC Coverage Factor k"] = record.gum_coverage_factor_k
-    row["MC Canonical Record (JSON)"] = json.dumps(
-        record.to_dict(), allow_nan=False, separators=(",", ":")
-    )
 
 
 def _add_calibrated_delta_columns(
@@ -576,7 +564,7 @@ def _ordered_output_columns(
         ("k_coverage", "k"),
         ("dominant", "Dominant"),
         ("budget_note", "Budget Note"),
-        ("budget_state", "State"),
+        ("budget_state", _BUDGET_STATE_COLUMN),
     ]
     for key, label in optional:
         if key in columns:

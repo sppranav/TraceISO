@@ -15,9 +15,10 @@ import numpy as np
 
 from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
 from config.settings import ProcessingConfig
+from domain.certified_reference import lookup_certified_value, resolve_certified_values
 from domain.corrections.delta import _compute_delta_stats
-from domain.elements.base import ElementConfig
-from domain.filters.outlier import apply_filter, resolve_cycle_range, sample_cycle_key
+from domain.elements.base import CertifiedValue, ElementConfig
+from domain.filters.outlier import resolve_cycle_range, sample_cycle_key
 from domain.models import CycleData, Sample
 from domain.observation_lookup import lookup_by_observation
 from domain.layer_status import APPLIED
@@ -179,18 +180,22 @@ def _resolve_runtime_reference_kind(
 def _resolve_runtime_reference_value(
     ratio_name: str,
     *,
-    reference_kind: str,
     processing_config: ProcessingConfig,
     element_config: ElementConfig,
-) -> Optional[float]:
-    """Return the certified reference value for a certified-mode ratio.
+    certified_values: Optional[Mapping[str, CertifiedValue]] = None,
+) -> Optional[CertifiedValue]:
+    """Return the certified reference (value and material) for a certified-mode ratio.
 
-    Returns ``None`` when classic bracketing against neighbouring standards should
-    be used instead.
+    Resolved by :mod:`domain.certified_reference`, the lookup the pipeline's
+    SSB and stored delta use, so the runtime delta divides by the selected
+    material's value. ``None`` means the selected material does not certify
+    the ratio, and the runtime delta is unavailable.
     """
-    if reference_kind != "certified":
-        return None
-    cv = element_config.certified_values.get(ratio_name)
+    if certified_values is None:
+        certified_values = resolve_certified_values(
+            element_config, processing_config.reference_material,
+        )
+    cv = lookup_certified_value(certified_values, ratio_name)
     if cv is None:
         return None
     value = float(cv.value)
@@ -199,7 +204,7 @@ def _resolve_runtime_reference_value(
             f"Invalid certified reference value for runtime delta ratio "
             f"{ratio_name!r}: certified reference must be finite and > 0."
         )
-    return value
+    return cv
 
 
 def _select_delta_source_ratio(
@@ -218,7 +223,12 @@ def get_runtime_filtered_cycle_data(
     filter_method: str = "None",
     filter_threshold: float = DEFAULT_OUTLIER_THRESHOLD_SD,
 ) -> CycleData:
-    """Return full-length cycle data with current range + runtime filter applied."""
+    """Return full-length cycle data restricted to the active cycle window.
+
+    As :func:`domain.filters.outlier.get_runtime_mask`: the processed mask
+    inside the window, with no second outlier pass. ``filter_method`` and
+    ``filter_threshold`` are accepted for call compatibility and not used.
+    """
     values = np.asarray(cycle_data.values, dtype=np.float64).copy()
     base_mask = np.asarray(cycle_data.mask, dtype=bool).copy()
 
@@ -249,25 +259,7 @@ def get_runtime_filtered_cycle_data(
 
     subset = values[start_idx:end_idx]
     subset_mask = base_mask[start_idx:end_idx]
-    candidate_mask = subset_mask & np.isfinite(subset)
-
-    if filter_method == "None":
-        runtime_mask[start_idx:end_idx] = candidate_mask
-        return CycleData(values=values, mask=runtime_mask)
-
-    finite_vals = subset[candidate_mask]
-    if len(finite_vals) < 3:
-        runtime_mask[start_idx:end_idx] = candidate_mask
-        return CycleData(values=values, mask=runtime_mask)
-
-    result = apply_filter(finite_vals, filter_method, filter_threshold)
-    # item 76: vectorised mask remap — avoid a Python-level loop over candidate indices
-    kept_subset_mask = np.zeros(len(subset), dtype=bool)
-    candidate_indices = np.where(candidate_mask)[0]
-    n_filter = min(len(candidate_indices), len(result.mask))
-    kept_subset_mask[candidate_indices[:n_filter]] = result.mask[:n_filter]
-
-    runtime_mask[start_idx:end_idx] = kept_subset_mask
+    runtime_mask[start_idx:end_idx] = subset_mask & np.isfinite(subset)
     return CycleData(values=values, mask=runtime_mask)
 
 
@@ -354,6 +346,7 @@ def compute_runtime_delta(
     element_config: Optional[ElementConfig] = None,
     reference_kind: Optional[str] = None,
     calibration_freshness: Optional[Mapping[str, Any]] = None,
+    certified_values: Optional[Mapping[str, CertifiedValue]] = None,
     _std_cd_cache: Optional[Dict] = None,  # item 75: build-level memoisation dict
 ) -> Optional[RuntimeDeltaResult]:
     """Compute runtime delta for one sample/ratio from current masks and ranges."""
@@ -410,7 +403,7 @@ def compute_runtime_delta(
     if reference_kind not in {"certified", "bracketing"}:
         return None
 
-    certified_ref: Optional[float] = None
+    certified_ref: Optional[CertifiedValue] = None
     if (
         reference_kind == "certified"
         and processing_config is not None
@@ -418,9 +411,9 @@ def compute_runtime_delta(
     ):
         certified_ref = _resolve_runtime_reference_value(
             ratio_name,
-            reference_kind=reference_kind,
             processing_config=processing_config,
             element_config=element_config,
+            certified_values=certified_values,
         )
 
     if reference_kind == "certified":
@@ -441,12 +434,9 @@ def compute_runtime_delta(
         sample_valid = sample_cd.valid_values
         if len(sample_valid) == 0:
             return None
-        std_mean = certified_ref
-        crm_name = None
-        if processing_config is not None:
-            crm_name = processing_config.reference_material or (
-                element_config.reference_material if element_config is not None else None
-            )
+        std_mean = float(certified_ref.value)
+        # The material that supplied the value, never inferred from settings.
+        crm_name = str(certified_ref.source or "")
         _ref_label = f"{crm_name} (certified)" if crm_name else "(certified)"
         prev_std_name = _ref_label
         next_std_name = _ref_label
@@ -615,6 +605,17 @@ def build_runtime_delta_map(
         for ratio_name in ratio_name_list
     }
 
+    # Resolve the certified values once per build, from the selected material.
+    certified_values: Optional[Dict[str, CertifiedValue]] = None
+    if (
+        "certified" in reference_kind_by_ratio.values()
+        and processing_config is not None
+        and element_config is not None
+    ):
+        certified_values = resolve_certified_values(
+            element_config, processing_config.reference_material,
+        )
+
     # item 75: per-build memoisation of filtered standard cycle data
     # Map-local: windows/filter context is fixed for this build.
     # Keyed by observation identity, ratio and consumed source layer.
@@ -637,6 +638,7 @@ def build_runtime_delta_map(
                 element_config=element_config,
                 reference_kind=reference_kind,
                 calibration_freshness=calibration_freshness,
+                certified_values=certified_values,
                 _std_cd_cache=_std_cd_cache,
             )
             if result is not None:

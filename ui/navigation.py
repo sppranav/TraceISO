@@ -7,8 +7,15 @@ SESSION_KEY_PROCESSED_EXCLUSIONS = "_processed_exclusions"
 SESSION_KEY_PROCESSED_MANUAL_EXCLUSIONS = "_processed_manual_exclusions"
 SESSION_KEY_PROCESSED_TYPES = "_processed_types"
 SESSION_KEY_PROCESSED_PROCESSING_CONFIG = "_processed_processing_config"
-SESSION_KEY_LAST_EDITED_SAMPLE_NAME = "_last_edited_sample_name"
+# Pending "open this run in the Sample Inspector" hand-off from a committed
+# classification edit: {"observation_id": str, "name": str}. Resolved by
+# observation identity; cleared by explicit sample navigation.
+SESSION_KEY_INSPECTOR_EDIT_HANDOFF = "_inspector_edit_handoff"
 SESSION_KEY_SAMPLE_SEARCH_FILTER = "sample_search_filter"
+# A bulk classification action awaiting Apply or Cancel:
+# {"kind": "batch" | "match", "type": str, "term": str, "runs": tuple}.
+# "runs" holds the observation IDs it was staged for; a different file drops it.
+SESSION_KEY_CLASSIFICATION_PENDING = "_classification_pending_action"
 SESSION_KEY_THEME_NAME = "theme_name"
 SESSION_KEY_SUPPRESS_RELOAD = "_suppress_reload"
 MAIN_SECTION_LABELS = [
@@ -44,6 +51,27 @@ def consume_main_section_request(*, session_state=None) -> str | None:
     session_state[MAIN_SECTION_KEY] = requested
     session_state[MAIN_SECTION_WIDGET_KEY] = requested
     return requested
+
+
+def clear_inspector_edit_handoff(*, session_state=None) -> None:
+    """Drop a pending edit hand-off; explicit sample navigation takes precedence."""
+    if session_state is None:
+        import streamlit as st
+
+        session_state = st.session_state
+    session_state.pop(SESSION_KEY_INSPECTOR_EDIT_HANDOFF, None)
+
+
+def consume_inspector_edit_handoff(*, session_state=None) -> dict | None:
+    """Return and clear a pending edit hand-off (consumed exactly once)."""
+    if session_state is None:
+        import streamlit as st
+
+        session_state = st.session_state
+    handoff = session_state.pop(SESSION_KEY_INSPECTOR_EDIT_HANDOFF, None)
+    if not isinstance(handoff, dict) or not handoff.get("observation_id"):
+        return None
+    return handoff
 
 # Widget keys that must survive navigating away from a lazily-rendered section
 # opt in with this prefix. Streamlit garbage-collects widget state when the

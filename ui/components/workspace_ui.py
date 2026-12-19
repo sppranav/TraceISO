@@ -7,11 +7,13 @@ application state, import domain code, or perform scientific calculations.
 from __future__ import annotations
 
 import html
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Callable
 
 import streamlit as st
+
+from ui.components.data_table import DataColumn, table_html
 
 
 _STATUS_TONES = frozenset({"neutral", "positive", "warning", "critical"})
@@ -117,12 +119,22 @@ def render_next_step(
 def render_compact_metadata(
     items: Sequence[tuple[str, object]],
     *,
+    tooltips: Mapping[str, str] | None = None,
     streamlit_api: Any | None = None,
 ) -> None:
-    """Render compact label/value metadata supplied by a caller."""
+    """Render compact label/value metadata supplied by a caller.
+
+    ``tooltips`` maps a label to hover text shown on that item.
+    """
+
+    tooltips = tooltips or {}
+
+    def _title(label: object) -> str:
+        text = tooltips.get(str(label))
+        return f' title="{html.escape(text, quote=True)}"' if text else ""
 
     entries = "".join(
-        '<span class="ws-metadata-item">'
+        f'<span class="ws-metadata-item"{_title(label)}>'
         f'<span class="ws-metadata-label">{html.escape(str(label))}</span>'
         f'<span class="ws-metadata-value">{html.escape(str(value))}</span>'
         "</span>"
@@ -159,25 +171,30 @@ def render_statistics_table(
     ``columns`` names the row-label column followed by one column per series;
     each row is a label and exactly one cell per series. Cells are escaped
     text in semantic table markup, so alignment never depends on whitespace.
+    Headings and row labels show quantity symbols in italic (``symbol_markup``);
+    the table uses the shared ``data-table`` style.
     """
 
     n_series = len(columns) - 1
     if n_series < 1:
         raise ValueError("A statistics table needs a label column and at least one series")
-    head = "".join(f'<th scope="col">{html.escape(str(name))}</th>' for name in columns)
-    body = []
+    table_columns = [DataColumn("label", columns[0], row_header=True, symbols=True)]
+    series_keys = [f"series_{index}" for index in range(n_series)]
+    table_columns.extend(
+        DataColumn(key, heading, numeric=True) for key, heading in zip(series_keys, columns[1:])
+    )
+    records = []
     for label, cells in rows:
         if len(cells) != n_series:
             raise ValueError(
                 f"Row {label!r} has {len(cells)} cells for {n_series} series"
             )
-        values = "".join(f"<td>{html.escape(str(cell))}</td>" for cell in cells)
-        body.append(f'<tr><th scope="row">{html.escape(str(label))}</th>{values}</tr>')
-    caption_markup = f"<caption>{html.escape(caption)}</caption>" if caption else ""
+        records.append({"label": label, **dict(zip(series_keys, cells))})
     _api(streamlit_api).markdown(
-        '<div class="ws-stats-table-wrap"><table class="ws-stats-table">'
-        f"{caption_markup}<thead><tr>{head}</tr></thead>"
-        f"<tbody>{''.join(body)}</tbody></table></div>",
+        table_html(
+            table_columns, records, max_height=None, table_class="ws-stats-table",
+            wrap_class="ws-stats-table-wrap", caption=caption,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -236,6 +253,7 @@ def render_subview_nav(
     default: str | None = None,
     current: str | None = None,
     streamlit_api: Any | None = None,
+    format_func: Callable[[str], str] | None = None,
 ) -> str:
     """Render a keyed single-select segmented control with a radio fallback.
 
@@ -243,7 +261,9 @@ def render_subview_nav(
     resolved (see :func:`ui.navigation.resolve_subview_selection`); this helper
     reads and writes no application state of its own. ``key`` is passed through
     to the widget, which is Streamlit's own bookkeeping, not a state read here.
-    The chosen option is returned to the controller.
+    The chosen option is returned to the controller. ``format_func`` changes
+    only the shown text (e.g. a count beside an option); the options, the key
+    and the returned value stay the same.
     """
 
     api = _api(streamlit_api)
@@ -255,6 +275,7 @@ def render_subview_nav(
     if default not in choices:
         raise ValueError("Workspace subnavigation default must be an option")
     fallback = current if current in choices else default
+    shown = {"format_func": format_func} if format_func is not None else {}
 
     segmented = getattr(api, "segmented_control", None)
     if callable(segmented):
@@ -263,6 +284,7 @@ def render_subview_nav(
             options=choices,
             key=key,
             label_visibility="collapsed",
+            **shown,
         )
         return selected if selected in choices else fallback
 
@@ -272,4 +294,5 @@ def render_subview_nav(
         horizontal=True,
         key=key,
         label_visibility="collapsed",
+        **shown,
     )

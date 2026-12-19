@@ -42,6 +42,58 @@ def _observation_label(sample) -> str:
     return f"#{int(sample.run_number)} · {sample.name} ({sample.sample_type})"
 
 
+def _assign_materials(
+    previous: dict,
+    standards: Sequence[str],
+    labels: dict,
+    material_id: str | None,
+    remembered: dict | None = None,
+) -> Tuple[dict, list]:
+    """Material per selected standard; returns ``(materials, mismatched)``.
+
+    A material is recorded when a standard is first selected and is not
+    changed by later reference-material changes: the processing check
+    (``eligibility_reason``) relies on it to refuse a run measured against a
+    different material. Standards whose recorded material differs from the
+    current reference are returned as *mismatched* for the operator to confirm.
+    Runs outside this session keep their assignment unchanged.
+
+    *remembered* holds the material each run last had while selected in this
+    session. A deselected standard leaves the saved assignments, so without it
+    selecting the run again would take the current material unconfirmed.
+    """
+    remembered = remembered or {}
+    materials = {o: m for o, m in previous.items() if o not in labels}
+    mismatched = []
+    for o in standards:
+        recorded = previous.get(o) or remembered.get(o)
+        if recorded and material_id is not None and recorded != material_id:
+            materials[o] = recorded
+            mismatched.append(o)
+        elif material_id is not None:
+            materials[o] = material_id
+        elif recorded:
+            materials[o] = recorded
+    return materials, mismatched
+
+
+def _render_material_mismatch(mismatched, labels, reference, key_prefix) -> bool:
+    """List standards recorded under another material; True when confirmed."""
+    runs = ", ".join(labels.get(o, o) for o in mismatched)
+    plural = len(mismatched) != 1
+    st.warning(
+        f"{len(mismatched)} selected standard{'s' if plural else ''} "
+        f"{'were' if plural else 'was'} assigned to a different reference "
+        f"material: {runs}. {'They are' if plural else 'It is'} not used with "
+        f"{reference} until you confirm {'they were' if plural else 'it was'} "
+        "measured against it."
+    )
+    return st.button(
+        f"Use {'these runs' if plural else 'this run'} for {reference}",
+        key=f"{key_prefix}_pb_calibration_confirm_material",
+    )
+
+
 def render_pb_calibration_controls(
     current: PbStandardCalibrationConfig,
     *,
@@ -128,9 +180,16 @@ def render_pb_calibration_controls(
     }
     roles.update({o: PB_CALIBRATION_ROLE_STANDARD for o in standards})
     roles.update({o: PB_CALIBRATION_ROLE_QC for o in qc})
-    materials = {o: m for o, m in current.material_assignments.items() if o not in labels}
-    if material_id is not None:
-        materials.update({o: material_id for o in standards})
+    memory_key = f"{key_prefix}_pb_calibration_material_memory"
+    remembered = dict(st.session_state.get(memory_key) or {})
+    materials, mismatched = _assign_materials(
+        current.material_assignments, standards, labels, material_id, remembered,
+    )
+    if mismatched and reference is not None:
+        if _render_material_mismatch(mismatched, labels, reference, key_prefix):
+            materials.update({o: material_id for o in mismatched})
+    remembered.update({o: materials[o] for o in standards if materials.get(o)})
+    st.session_state[memory_key] = remembered
     by_id = {s.observation_id: s for s in candidates}
     locators = {
         o: {"name": by_id[o].name, "run_number": int(by_id[o].run_number), "sample_type": by_id[o].sample_type}

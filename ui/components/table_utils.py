@@ -1,29 +1,77 @@
-"""Shared table formatting helpers for the Uncertainty tab diagnostic tables."""
+"""Contributor and budget tables of the Uncertainty tab in the shared style.
+
+The contributor tables (diagnostics, CRM certified value, reference value,
+Budget Detail) share one shape: text columns, a Status column, values the
+caller supplies as raw numbers, and the variance share. They are drawn with
+``ui/components/data_table`` (tables plan 2026-12-17).
+"""
 
 from __future__ import annotations
 
-import pandas as pd
+from typing import Any, Collection, Mapping, Sequence
 
-_STATUS_STYLES: dict[str, str] = {
-    "ACTIVE": "background-color: rgba(46, 204, 113, 0.18)",
-    "OK": "background-color: rgba(46, 204, 113, 0.18)",
-    "ELEVATED": "background-color: rgba(241, 196, 15, 0.22)",
-    "INTERF": "background-color: rgba(230, 126, 34, 0.22)",
-    "HIGH": "background-color: rgba(231, 76, 60, 0.25)",
-    "MISSING": "background-color: rgba(231, 76, 60, 0.15)",
-    "BY DESIGN": "background-color: rgba(149, 165, 166, 0.15)",
-    "INSUFFICIENT": "background-color: rgba(149, 165, 166, 0.20)",
-    "UNAVAILABLE": "background-color: rgba(149, 165, 166, 0.20)",
-}
+from ui.components.data_table import DataColumn, render_table
+
+#: Share columns shown with one decimal (UI/UX small defects D2).
+VARIANCE_SHARE_COLUMN = "Variance share (%)"
+CONTRIBUTION_COLUMN = "uᵢ(y)"
+RELATIVE_CONTRIBUTION_COLUMN = "uᵢ(y) (‰)"
+CONTRIBUTOR_DOF_COLUMN = "νᵢ"
+CONTRIBUTION_TOOLTIP = "Standard uncertainty contribution"
+DOF_TOOLTIP = "Degrees of freedom"
+_SHARE = DataColumn(VARIANCE_SHARE_COLUMN, VARIANCE_SHARE_COLUMN, kind="share")
+
+#: Columns of text, aligned left; every other column holds a value.
+TEXT_COLUMNS = frozenset({"Contributor", "Status", "Source", "Classification"})
 
 
-def style_status_column(
-    df: pd.DataFrame, col: str = "Status"
-) -> "pd.io.formats.style.Styler":
-    """Return a Styler with background-colour highlighting on *col*."""
-    if col not in df.columns:
-        return df.style
-    return df.style.map(
-        lambda v: _STATUS_STYLES.get(str(v).upper(), ""),
-        subset=[col],
-    )
+def status_table_columns(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    text_columns: Collection[str] = TEXT_COLUMNS,
+    status_column: str = "Status",
+) -> list[DataColumn]:
+    """Columns in the key order of the first row; values right, text left."""
+    if not rows:
+        return []
+    columns = []
+    for name in rows[0]:
+        if name == status_column:
+            columns.append(DataColumn(name, name, kind="status"))
+        elif name == VARIANCE_SHARE_COLUMN:
+            columns.append(_SHARE)
+        elif name in {CONTRIBUTION_COLUMN, RELATIVE_CONTRIBUTION_COLUMN}:
+            columns.append(DataColumn(name, name, kind="reported_u", tooltip=CONTRIBUTION_TOOLTIP))
+        elif name == CONTRIBUTOR_DOF_COLUMN:
+            columns.append(DataColumn(name, name, kind="dof", tooltip=DOF_TOOLTIP))
+        else:
+            columns.append(DataColumn(name, name, numeric=name not in text_columns))
+    return columns
+
+
+def render_status_table(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    key: str,
+    text_columns: Collection[str] = TEXT_COLUMNS,
+) -> None:
+    """Draw a contributor table in the shared style (no sorting, no CSV:
+    the contributor values are in the Excel and JSON exports)."""
+    render_table(status_table_columns(rows, text_columns=text_columns), rows, key=key)
+
+
+def contributor_row(
+    contributor,
+    *,
+    status: str,
+) -> dict:
+    """One diagnostic contributor with raw values and an explicit activity status."""
+    active = bool(contributor.is_active)
+    return {
+        "Contributor": contributor.display_name,
+        "Status": "ACTIVE" if active else status,
+        CONTRIBUTION_COLUMN: contributor.value_abs if active else 0,
+        RELATIVE_CONTRIBUTION_COLUMN: contributor.value_rel_permil if active else 0,
+        VARIANCE_SHARE_COLUMN: contributor.percentage_contribution,
+        CONTRIBUTOR_DOF_COLUMN: contributor.degrees_of_freedom,
+    }

@@ -12,21 +12,25 @@ import streamlit as st
 from config.settings import UncertaintyConfig
 from domain.models import Sample
 from domain.uncertainty.scope import (
-    CROSS_RATIO_INDEPENDENCE_NOTE,
     budget_scope as _canonical_budget_scope,
     budget_scope_label as _canonical_budget_scope_label,
     is_invalid_budget_scope as _canonical_is_invalid_budget_scope,
+    cross_ratio_note_for_engine,
 )
 from ui.formatting import (
+    budget_reports_delta,
     format_uncertainty,
+    format_uncertainty_unit_pair,
     format_value_matched,
     format_with_k,
     get_k_footnote,
 )
 from ui.runtime_budget_cache import build_cached_runtime_uncertainty_map
 from ui.tabs.uncertainty_sections.common import _render_compact_summary
+from config.contributor_names import canonical_contributor_name
 from ui.tabs.uncertainty_sections.config_controls import (
     _ALWAYS_BY_DESIGN,
+    _CONTRIBUTOR_TOGGLE_GROUPS,
     contributor_display_label,
     _coverage_footnote_for_config,
 )
@@ -35,7 +39,12 @@ from ui.tabs.uncertainty_sections.equations_mc import (
     _render_mc_cross_check,
 )
 from ui.tabs.uncertainty_sections import shared_ui
-from ui.components.table_utils import style_status_column
+from ui.components.data_table import DataColumn, SortOption, render_table, rows_to_csv
+from ui.components.table_utils import (
+    CONTRIBUTION_COLUMN, CONTRIBUTOR_DOF_COLUMN, RELATIVE_CONTRIBUTION_COLUMN,
+    VARIANCE_SHARE_COLUMN, render_status_table,
+)
+from ui.components.budget_scope import render_budget_scope_status
 from ui.tabs.uncertainty_sections.ui_context import UncertaintyUiContext
 from ui.config_plotly import get_plotly_config
 from ui.theme import get_theme
@@ -119,6 +128,7 @@ def _render_summary_table(
             continue
         rows.append({
             "Sample": sample.name,
+            "Run": sample.run_number,
             "_sample_label": format_sample_display_label(sample),
             "_sample_key": get_sample_state_key(sample),
             "Type": sample.sample_type.upper(),
@@ -173,21 +183,7 @@ def _render_summary_table(
     drop_cols = list(meta["collapsed_columns"])
     display_df = df.drop(columns=drop_cols) if drop_cols else df
 
-    numeric_cols = [c for c in meta["numeric_columns"] if c in display_df.columns]
-    styler = display_df.style.map(_flag_cell_style, subset=["Flag"]).map(
-        _type_cell_style, subset=["Type"]
-    )
-    column_config = {
-        col: st.column_config.NumberColumn(col, format=meta["formats"].get(col, "%.4g"))
-        for col in numeric_cols
-    }
-    st.dataframe(
-        styler,
-        width="stretch",
-        hide_index=True,
-        key="uncertainty_summary_table",
-        column_config=column_config,
-    )
+    _render_summary_display_table(display_df, meta, ratio_name, [row["_sample_label"] for row in rows])
 
     for note in meta["collapsed_captions"]:
         st.caption(note)
@@ -196,6 +192,7 @@ def _render_summary_table(
     flag_metric_label = "expanded relative U" if is_absolute else "expanded delta U"
     st.caption(
         f"Flag basis: {flag_metric_label} median over eligible session samples. "
+        f"{_flag_basis_note(is_absolute)} "
         "OK = Normal | "
         f"ELEVATED = Elevated ({getattr(u_config, 'summary_flag_elevated_multiple', 2.0):g}x-"
         f"{getattr(u_config, 'summary_flag_high_multiple', 3.0):g}x session median) | "
@@ -316,30 +313,86 @@ def _compute_flag(
     return "OK"
 
 
-_FLAG_BG = {
-    "OK": "background-color: rgba(46, 204, 113, 0.18)",
-    "ELEVATED": "background-color: rgba(241, 196, 15, 0.22)",
-    "INTERF": "background-color: rgba(230, 126, 34, 0.22)",
-    "HIGH": "background-color: rgba(231, 76, 60, 0.25)",
-    "INSUFFICIENT": "background-color: rgba(149, 165, 166, 0.20)",
-    "UNAVAILABLE": "background-color: rgba(149, 165, 166, 0.20)",
-}
-_TYPE_FG = {
-    "SMP": "color: #4A90D9",
-    "STD": "color: #9B59B6",
-    "QC": "color: #16A085",
-    "BLK": "color: #7F8C8D",
+#: Flag and Type cells keep their text inside a coloured badge, so the meaning
+#: never depends on colour alone (theme classes, light and dark).
+_FLAG_BADGES = {
+    "OK": "pl-flag-ok",
+    "ELEVATED": "pl-flag-elev",
+    "INTERF": "pl-flag-interf",
+    "HIGH": "pl-flag-high",
+    "INSUFFICIENT": "pl-flag-unav",
+    "UNAVAILABLE": "pl-flag-unav",
 }
 
 
-def _flag_cell_style(value) -> str:
-    """pandas Styler hook: colour the Flag cell by status."""
-    return _FLAG_BG.get(str(value), "")
+def _flag_basis_note(is_absolute: bool) -> str:
+    """How the flag basis relates to the U − median U column (D3)."""
+    if is_absolute:
+        return (
+            "Flags compare relative U with its session median; "
+            "the U − median U column is in the units of U."
+        )
+    # In delta mode U is already in \u2030 \u03b4, so flag and column share one basis.
+    return (
+        "Flags compare U(\u03b4) with its session median; "
+        "the U − median U column is in \u2030, like U(\u03b4)."
+    )
 
 
-def _type_cell_style(value) -> str:
-    """pandas Styler hook: tint the sample-type text."""
-    return _TYPE_FG.get(str(value).upper(), "")
+def _summary_table_columns(display_df: pd.DataFrame, meta: Dict) -> List[DataColumn]:
+    """Uncertainty Summary display columns with the Results reporting precision."""
+    is_absolute = meta["is_absolute"]
+    value_col, uc_col, u_col, delta_col = (
+        meta["value_col"], meta["uc_col"], meta["u_col"], meta["delta_col"]
+    )
+    columns = [
+        DataColumn("Sample", "Sample", kind="sample"),
+        DataColumn("Run", "Run", kind="run"),
+        DataColumn("Type", "Type", kind="type"),
+        DataColumn(
+            value_col, value_col if is_absolute else value_col.removesuffix(" ‰") + " (‰)",
+            kind="ratio" if is_absolute else "delta", uncertainty_key=u_col,
+        ),
+        DataColumn(uc_col, "u_c" if is_absolute else "u_c of δ (‰)", kind="reported_u"),
+        DataColumn(u_col, "U" if is_absolute else "U of δ (‰)", kind="reported_u"),
+        # U − median U to the decimal places of the row's U as shown; the
+        # round-up rule is for reported uncertainties, not their differences.
+        DataColumn(
+            delta_col, delta_col, kind="difference",
+            difference_of="ratio" if is_absolute else "delta", uncertainty_key=u_col,
+        ),
+        DataColumn("k", "k", kind="k"),
+        DataColumn("ν_eff", "ν_eff", kind="dof", tooltip="Degrees of freedom"),
+        DataColumn("Dominant", "Dominant"),
+        DataColumn("Flag", "Flag", kind="status", badges=_FLAG_BADGES),
+    ]
+    return [column for column in columns if column.key in display_df.columns]
+
+
+def _render_summary_display_table(
+    display_df: pd.DataFrame, meta: Dict, ratio_name: str, csv_sample_labels: List[str]
+) -> None:
+    """Show the split identity while retaining the existing C1 download columns."""
+    rows = display_df.to_dict("records")
+    csv_columns = [DataColumn(name, name) for name in display_df.columns if name != "Run"]
+    csv_rows = [{**row, "Sample": label} for row, label in zip(rows, csv_sample_labels)]
+    render_table(
+        _summary_table_columns(display_df, meta), rows,
+        key="uncertainty_summary_table",
+        sort_options=_summary_sort_options(meta),
+        csv_name=f"uncertainty_summary_{ratio_name.replace('/', '_')}.csv",
+        csv_data=rows_to_csv(csv_columns, csv_rows),
+    )
+
+
+def _summary_sort_options(meta: Dict) -> List[SortOption]:
+    """Sort by choices (owner decision 2026-12-17); run order first."""
+    return [
+        SortOption("Run order", None),
+        SortOption("Combined standard uncertainty, largest first", meta["uc_col"]),
+        SortOption("Expanded uncertainty U, largest first", meta["u_col"]),
+        SortOption("U \u2212 median U, largest first", meta["delta_col"]),
+    ]
 
 
 def _build_summary_display_dataframe(
@@ -354,13 +407,14 @@ def _build_summary_display_dataframe(
 ) -> tuple[pd.DataFrame, Dict]:
     """Build the numeric, sortable summary display DataFrame.
 
-    Numeric columns keep float dtype (``NaN`` for invalid scopes) so the
-    Streamlit table sorts numerically. The human-readable status lives in the
+    Numeric columns keep float dtype (``NaN`` for invalid scopes) so Sort by
+    orders them numerically and puts missing values last. The human-readable status lives in the
     ``Flag`` column only. The internal ``rows`` contract is untouched.
     """
     uc_col = "u_c" if is_absolute else "u(δ) ‰"
     u_col = "U" if is_absolute else "U(δ) ‰"
-    delta_col = "Δ vs median"
+    # U minus the session median U, in the units of U (UI/UX small defects D3).
+    delta_col = "U − median U (abs.)" if is_absolute else "U − median U (‰)"
     ratio_label = format_isotope_label(ratio_name)
     value_col = ratio_label if is_absolute else f"δ {ratio_label} ‰"
     numeric_columns = [value_col, uc_col, u_col, delta_col, "k", "ν_eff"]
@@ -381,7 +435,8 @@ def _build_summary_display_dataframe(
             high_multiple=high_multiple,
         )
         record = {
-            "Sample": row["_sample_label"],
+            "Sample": row["Sample"],
+            "Run": row.get("Run"),
             "Type": row["Type"],
         }
         record[value_col] = _measurand_value(budget, is_absolute=is_absolute)
@@ -409,6 +464,7 @@ def _build_summary_display_dataframe(
 
     column_order = [
         "Sample",
+        "Run",
         "Type",
         value_col,
         uc_col,
@@ -420,6 +476,7 @@ def _build_summary_display_dataframe(
         "Flag",
     ]
     df = pd.DataFrame(records, columns=column_order)
+    df["Run"] = pd.array(df["Run"], dtype="Int64")
     for col in numeric_columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
@@ -443,20 +500,13 @@ def _build_summary_display_dataframe(
         )
 
     meta = {
+        "value_col": value_col,
+        "is_absolute": is_absolute,
         "uc_col": uc_col,
         "u_col": u_col,
         "delta_col": delta_col,
-        "numeric_columns": numeric_columns,
         "collapsed_columns": collapsed_columns,
         "collapsed_captions": collapsed_captions,
-        "formats": {
-            value_col: "%.8g" if is_absolute else "%+.4f",
-            uc_col: "%.4g",
-            u_col: "%.4g",
-            delta_col: "%+.3g",
-            "k": "%.2f",
-            "ν_eff": "%.1f",
-        },
     }
     return df, meta
 
@@ -511,6 +561,31 @@ def _format_dominant(name: str, *, budget=None) -> str:
     return name.replace("_", " ").replace("u ", "").strip().title()
 
 
+def budget_summary_uncertainty_items(budget) -> list[tuple[str, str]]:
+    """The u_c and U rows of the Budget Detail summary, in both unit sets (UN1)."""
+    is_delta = budget_reports_delta(budget)
+    return [
+        (
+            "Combined standard uncertainty u_c",
+            format_uncertainty_unit_pair(
+                budget.u_combined_abs,
+                budget.u_combined_rel_permil,
+                is_delta=is_delta,
+                bold=False,
+            ),
+        ),
+        (
+            f"Expanded uncertainty U (k = {budget.coverage_factor_k:.2f})",
+            format_uncertainty_unit_pair(
+                budget.expanded_abs,
+                budget.expanded_rel_permil,
+                is_delta=is_delta,
+                bold=False,
+            ),
+        ),
+    ]
+
+
 def _inactive_by_design_names(u_config: Optional[UncertaintyConfig]) -> set[str]:
     """Return contributor names that are inactive by design under current config."""
     names = set(_ALWAYS_BY_DESIGN)
@@ -534,6 +609,15 @@ def _get_budget_contributor_status(
 
 # Detail view
 
+def _all_runs(state, rows: List[Dict]) -> list:
+    """Every processed run, to name a focus run that has no budget row here."""
+    result = getattr(state, "result", None)
+    samples = getattr(result, "samples", None)
+    if samples:
+        return list(samples)
+    return [r["_sample"] for r in rows if r.get("_sample") is not None]
+
+
 def _render_detail_selector(
     rows: List[Dict],
     ratio_name: str,
@@ -556,14 +640,16 @@ def _render_detail_selector(
         r.get("_sample_key", str(r["Sample"])): r.get("_sample_label", str(r["Sample"]))
         for r in detail_rows
     }
-    widget_key = "uncertainty_detail_sample"
-    if st.session_state.get(widget_key) not in option_keys:
-        st.session_state[widget_key] = option_keys[0]
-    selected = st.selectbox(
+    # Back in Budget review: a pending Back action has been used.
+    st.session_state.pop(shared_ui.RETURN_VIEW_KEY, None)
+    # Opens on the run being reviewed (sidebar, an earlier choice here or in
+    # Diagnostics), not on the first eligible run (UX-01/02).
+    selected = shared_ui.render_run_selector(
         "Select sample for detail view",
-        options=option_keys,
-        format_func=lambda key: labels.get(key, str(key)),
-        key=widget_key,
+        option_keys,
+        labels,
+        key="uncertainty_detail_sample",
+        focus_label=shared_ui.focus_run_label(_all_runs(state, rows)),
     )
 
     row = next((r for r in detail_rows if r.get("_sample_key", str(r["Sample"])) == selected), None)
@@ -656,11 +742,7 @@ def _render_detail_view(
                 ("Status", _budget_scope_label(budget)),
             ]
         )
-        if getattr(budget, "scope_note", ""):
-            if _budget_scope(budget) == "insufficient_data":
-                st.warning(budget.scope_note)
-            else:
-                st.error(budget.scope_note)
+        render_budget_scope_status(budget, streamlit_api=st)
         return
 
     inactive = [c for c in contributors if not c.is_active]
@@ -691,6 +773,30 @@ def _render_detail_view(
         user_disabled_names.update(u_config.disabled_contributor_names())
     visible_by_design = [c for c in by_design if c.name not in user_disabled_names]
     is_absolute = u_config.output_mode == "absolute_ratio" if u_config else False
+
+    # Why each hidden contributor is left out, for the caption under the
+    # budget table (UN2). Display only: the sets above are unchanged.
+    _detail_symbol = ""
+    if state is not None:
+        _detail_symbol = getattr(state, "element_symbol", "") or ""
+        if not _detail_symbol and getattr(state, "element_config", None) is not None:
+            _detail_symbol = getattr(state.element_config, "symbol", "")
+    _toggle_names = _budget_toggle_names(
+        _toggle_group_for(getattr(budget, "engine", None), getattr(context, "ui_kind", None))
+    )
+    hidden_reasons = {
+        c.name: hidden_contributor_reason(
+            c.name,
+            user_disabled=user_disabled_names,
+            enabled=bool(
+                u_config is not None
+                and u_config.is_contributor_enabled(c.name, element_symbol=_detail_symbol)
+            ),
+            is_absolute=is_absolute,
+            toggle_names=_toggle_names,
+        )
+        for c in by_design
+    }
     crm_inactive_in_delta = (
         not is_absolute and any(c.name == "u_crm" for c in visible_by_design)
     )
@@ -699,25 +805,23 @@ def _render_detail_view(
             "Certified/assigned reference-ratio uncertainty is inactive in "
             "delta-value reporting."
         )
-    remaining_by_design = [
-        c for c in visible_by_design
-        if not (crm_inactive_in_delta and c.name == "u_crm")
-    ]
-    if remaining_by_design:
-        st.info(
-            f"{len(remaining_by_design)} contributor(s) inactive under the current settings: "
-            + ", ".join(c.display_name for c in remaining_by_design)
-            + "."
-        )
+    # Every contributor the budget table leaves out (the "Not included" note
+    # under it lists the same set, by reason), with the table's labels.
+    not_included_message = not_included_summary_message([
+        _budget_source_label(c, ui_kind=getattr(context, "ui_kind", None))
+        for c in by_design
+    ])
+    if not_included_message:
+        st.info(not_included_message)
 
+    # Both unit sets, as the Inspector shows them (D5, plan 2 UN1): the budget's
+    # *_abs value ("δ (‰)" for an SSB delta budget, else absolute ratio) and
+    # the relative value in ‰ of the ratio. Read from the budget, not recomputed.
+    uncertainty_items = budget_summary_uncertainty_items(budget)
     if is_absolute:
         summary_items = [
             ("Result", format_value_matched(budget.ratio_value, budget.u_combined_abs)),
-            ("Combined standard uncertainty u_c", format_uncertainty(budget.u_combined_abs)),
-            (
-                f"Expanded uncertainty U (k = {budget.coverage_factor_k:.2f})",
-                format_uncertainty(budget.expanded_abs),
-            ),
+            *uncertainty_items,
             ("Effective DoF", _format_effective_dof_value(budget.effective_dof, coverage_method=budget.coverage_method)),
         ]
     else:
@@ -731,16 +835,11 @@ def _render_detail_view(
                 result_label,
                 f"{format_value_matched(delta_value, budget.u_combined_abs)} ‰",
             ),
-            ("Combined standard uncertainty u_c", format_uncertainty(budget.u_combined_abs, unit="‰")),
-            (
-                f"Expanded uncertainty U (k = {budget.coverage_factor_k:.2f})",
-                format_uncertainty(budget.expanded_abs, unit="‰"),
-            ),
+            *uncertainty_items,
             ("Effective DoF", _format_effective_dof_value(budget.effective_dof, coverage_method=budget.coverage_method)),
         ]
     _render_compact_summary(summary_items)
-    if getattr(budget, "scope_note", ""):
-        st.info(budget.scope_note)
+    render_budget_scope_status(budget, streamlit_api=st)
 
     st.markdown("**Variance Share**")
     ui_kind = getattr(context, "ui_kind", None)
@@ -757,6 +856,8 @@ def _render_detail_view(
         is_absolute=is_absolute,
         inactive_by_design=_BY_DESIGN,
         ui_kind=ui_kind,
+        engine=getattr(budget, "engine", None),
+        hidden_reasons=hidden_reasons,
         coverage_footnote=(
             _coverage_footnote_for_config(u_config)
             if u_config is not None
@@ -764,12 +865,13 @@ def _render_detail_view(
         ),
     )
 
-    _render_diagnostic_jump_actions(contributors, context)
+    _render_diagnostic_jump_actions(contributors, context, sample=sample)
 
     # Equations in expander
     with st.expander("Equations & Coverage", expanded=False):
         _render_equations(budget, is_absolute=is_absolute)
-        st.caption(CROSS_RATIO_INDEPENDENCE_NOTE)
+        # The Sr two-refinement sentence only for the Sr engine (D7).
+        st.caption(cross_ratio_note_for_engine(getattr(budget, "engine", None)))
 
     # Copyable budget debug dump (Dev mode) — exposes the exact inputs behind
     # each contributor (cycle range, filter, derived cycle counts) so app
@@ -927,6 +1029,58 @@ def build_budget_debug_report(
 
     return "\n".join(lines)
 
+def budget_table_rows(
+    contributors: list,
+    *,
+    is_absolute: bool = False,
+    inactive_by_design: Optional[set[str]] = None,
+    ui_kind: Optional[str] = None,
+    hidden_reasons: Optional[Dict[str, str]] = None,
+) -> tuple[list[dict], Dict[str, list[str]]]:
+    """Rows of the Budget Detail table (C7) and the contributors left out.
+
+    Contributors inactive by design are not rows; they are returned by
+    reason for the caption below the table (D6, UN2). The variance share
+    keeps full precision; the table shows one decimal (D2).
+    """
+    rows = []
+    hidden_labels: Dict[str, list[str]] = {
+        HIDDEN_SWITCHED_OFF: [], HIDDEN_NOT_USED: [], HIDDEN_ZERO: [],
+    }
+    for c in contributors:
+        status = _get_budget_contributor_status(
+            c,
+            inactive_by_design=inactive_by_design,
+        )
+        # Hide contributors that are inactive by design (user-unchecked or
+        # structurally zero); a caption below names them (D6).
+        if status == "BY DESIGN":
+            reason = (hidden_reasons or {}).get(c.name) or (
+                HIDDEN_ZERO if c.name in _ALWAYS_BY_DESIGN else HIDDEN_SWITCHED_OFF
+            )
+            hidden_labels.setdefault(reason, []).append(
+                _budget_source_label(c, ui_kind=ui_kind)
+            )
+            continue
+
+        # Classification: full text
+        classification = f"Type {c.type_ab}" if c.type_ab else ""
+
+        source_label = _budget_source_label(c, ui_kind=ui_kind)
+        d = {
+            "Status": status,
+            "Source": source_label,
+            "Classification": classification,
+        }
+        if is_absolute:
+            d[CONTRIBUTION_COLUMN] = c.value_abs if c.is_active else 0
+        d[RELATIVE_CONTRIBUTION_COLUMN] = c.value_rel_permil if c.is_active else 0
+        d[VARIANCE_SHARE_COLUMN] = c.percentage_contribution
+        d[CONTRIBUTOR_DOF_COLUMN] = c.degrees_of_freedom
+        rows.append(d)
+    return rows, hidden_labels
+
+
 def _render_budget_table(
     contributors: list,
     *,
@@ -934,47 +1088,29 @@ def _render_budget_table(
     inactive_by_design: Optional[set[str]] = None,
     coverage_footnote: Optional[str] = None,
     ui_kind: Optional[str] = None,
+    engine: Optional[str] = None,
+    hidden_reasons: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Budget breakdown table (JCGM 100:2008 notation)."""
-    rows = []
-    for c in contributors:
-        status = _get_budget_contributor_status(
-            c,
-            inactive_by_design=inactive_by_design,
-        )
-        # Hide contributors that are inactive by design (user-unchecked or
-        # structurally zero); they add no information to the printed table.
-        if status == "BY DESIGN":
-            continue
+    """Budget breakdown table (JCGM 100:2008 notation).
 
-        # DoF display
-        if c.degrees_of_freedom == float('inf'):
-            dof_str = "\u221e"
-        else:
-            dof_str = str(int(c.degrees_of_freedom))
-
-        # Classification: full text
-        classification = f"Type {c.type_ab}" if c.type_ab else ""
-
-        source_label = contributor_display_label(c.name, ui_kind=ui_kind)
-        if source_label == c.name:
-            source_label = _strip_type_suffix(c.display_name)
-        d = {
-            "Status": status,
-            "Source": source_label,
-            "Classification": classification,
-        }
-        if is_absolute:
-            d["Standard uncertainty contribution u\u1d62(y)"] = format_uncertainty(c.value_abs) if c.is_active else "0"
-            d["Relative contribution u\u1d62(y) (\u2030)"] = format_uncertainty(c.value_rel_permil, unit="\u2030") if c.is_active else "0 \u2030"
-        else:
-            d["Standard uncertainty contribution u\u1d62(y) (\u2030)"] = format_uncertainty(c.value_rel_permil, unit="\u2030") if c.is_active else "0 \u2030"
-        d["Variance share (%)"] = round(c.percentage_contribution, 1)
-        d["Degrees of freedom \u03bd\u1d62"] = dof_str
-        rows.append(d)
-
-    df = pd.DataFrame(rows)
-    st.dataframe(style_status_column(df), width="stretch", hide_index=True)
+    ``hidden_reasons`` maps each by-design contributor name to why it is left
+    out (UN2); without an entry, u_crm counts as zero and others as switched off.
+    """
+    rows, hidden_labels = budget_table_rows(
+        contributors,
+        is_absolute=is_absolute,
+        inactive_by_design=inactive_by_design,
+        ui_kind=ui_kind,
+        hidden_reasons=hidden_reasons,
+    )
+    render_status_table(rows, key="budget_detail_table")
+    hidden_note = hidden_contributors_caption(
+        switched_off=hidden_labels[HIDDEN_SWITCHED_OFF],
+        not_used=hidden_labels[HIDDEN_NOT_USED],
+        zero=hidden_labels[HIDDEN_ZERO],
+    )
+    if hidden_note:
+        st.caption(hidden_note)
 
     # Caption for contributor status.
     st.caption(
@@ -983,11 +1119,157 @@ def _render_budget_table(
         "BY DESIGN\u2009\u2014\u2009contributor is zero under current settings "
         "(e.g. u_crm cancels in \u03b4-mode)."
     )
-    st.caption(
-        "Contributors are displayed in relative \u2030 for readability. "
-        "RSS combination is performed in absolute ratio units."
-    )
+    st.caption(budget_combination_caption(engine, is_absolute=is_absolute))
     st.caption(coverage_footnote or get_k_footnote())
+
+
+def _budget_source_label(contributor, *, ui_kind: Optional[str] = None) -> str:
+    """The contributor's name as the Budget Detail table shows it."""
+    label = contributor_display_label(contributor.name, ui_kind=ui_kind)
+    if label == contributor.name:
+        label = _strip_type_suffix(contributor.display_name)
+    return label
+
+
+HIDDEN_SWITCHED_OFF = "switched_off"
+HIDDEN_NOT_USED = "not_used"
+HIDDEN_ZERO = "zero"
+_HIDDEN_REASON_TEXT = (
+    (HIDDEN_SWITCHED_OFF, "Switched off in budget settings"),
+    (HIDDEN_NOT_USED, "Not used by this engine"),
+    (HIDDEN_ZERO, "Zero under current settings"),
+)
+
+
+def hidden_contributors_caption(
+    *,
+    switched_off: list[str] = (),
+    not_used: list[str] = (),
+    zero: list[str] = (),
+) -> Optional[str]:
+    """Name the contributors the table leaves out, by reason (D6, plan 2 UN2).
+
+    Up to three short lists: switched off in budget settings, not used by this
+    engine, zero under current settings. A name is listed once, under its first
+    reason. A single included term shows a 100 % share; the caption says the
+    share is of the included contributors only. None when nothing is hidden.
+    """
+    lists = {HIDDEN_SWITCHED_OFF: switched_off, HIDDEN_NOT_USED: not_used, HIDDEN_ZERO: zero}
+    seen: set[str] = set()
+    parts: list[str] = []
+    for reason, heading in _HIDDEN_REASON_TEXT:
+        names = []
+        for label in lists[reason] or ():
+            if label and label not in seen:
+                seen.add(label)
+                names.append(label)
+        if names:
+            parts.append(f"{heading}: {', '.join(names)}.")
+    if not parts:
+        return None
+    return (
+        "Not included in this budget. "
+        + " ".join(parts)
+        + " Variance shares are relative to the included contributors."
+    )
+
+
+def _budget_toggle_names(group_key: Optional[str]) -> Optional[set[str]]:
+    """Contributors that budget settings offer a control for, for one engine group."""
+    if group_key not in _CONTRIBUTOR_TOGGLE_GROUPS:
+        return None
+    names = {
+        canonical_contributor_name(item_name)
+        for _title, items in _CONTRIBUTOR_TOGGLE_GROUPS[group_key]
+        for item_name, _label in items
+    }
+    if "enable_srm_repeatability" in names:
+        # One control (with the SD/SE mode) covers both Engine A variants.
+        names.update({"u_std_repeatability", "u_std_repeatability_se"})
+    return names
+
+
+def _toggle_group_for(budget_engine: Optional[str], ui_kind: Optional[str]) -> Optional[str]:
+    if ui_kind == "sr_internal":
+        return "internal_normalization"
+    if ui_kind in _CONTRIBUTOR_TOGGLE_GROUPS:
+        return ui_kind
+    return {
+        "internal_normalization": "internal_normalization",
+        "ssb_delta": "ssb_delta",
+        "pb_tl_external_normalization": "pb_tl",
+    }.get(str(budget_engine or ""))
+
+
+def not_included_summary_message(labels: list[str]) -> Optional[str]:
+    """The Budget Detail box above the summary: every contributor left out of the budget.
+
+    It names the same contributors as the "Not included" note under the
+    Budget Table (same labels, same de-duplication), which gives the reason
+    for each. It replaces "N contributor(s) inactive under the current
+    settings", which left out contributors the analyst had switched off and
+    so read as an incomplete count (owner browser check 2026-12-17). None
+    when nothing is left out.
+    """
+    names: list[str] = []
+    for label in labels:
+        if label and label not in names:
+            names.append(label)
+    if not names:
+        return None
+    return (
+        f"Not included in this budget ({len(names)}): "
+        + ", ".join(names)
+        + ". The note under the Budget Table gives the reason for each."
+    )
+
+
+def hidden_contributor_reason(
+    name: str,
+    *,
+    user_disabled: set[str],
+    enabled: bool,
+    is_absolute: bool,
+    toggle_names: Optional[set[str]],
+) -> str:
+    """Why a contributor the budget table hides is left out (UN2).
+
+    Switched off when the analyst unticked it, or when it is off by default
+    and budget settings offer a control for it. Zero under current settings
+    for the always-by-design terms (u_crm) when they cancel in delta output
+    or are enabled but carry nothing. Not used by this engine when it is off
+    and the engine's settings offer no control for it (e.g. u_bias_ref in the
+    Sr workflow). Without a known engine group, off terms count as switched off.
+    """
+    if name in user_disabled:
+        return HIDDEN_SWITCHED_OFF
+    if name in _ALWAYS_BY_DESIGN and (not is_absolute or enabled):
+        return HIDDEN_ZERO
+    if enabled:
+        return HIDDEN_ZERO
+    if toggle_names is not None and name not in toggle_names:
+        return HIDDEN_NOT_USED
+    return HIDDEN_SWITCHED_OFF
+
+
+def budget_combination_caption(engine: Optional[str], *, is_absolute: bool) -> str:
+    """Where the contributors are combined, by engine (UI/UX small defects D1).
+
+    Engine A (Sr, ``internal_normalization``) combines in absolute ratio units;
+    Engines B and C and the Pb-calibrated engine combine in relative \u2030
+    (``shared_engine.combine_and_build_budget_shared``). Display only.
+    """
+    if engine == "internal_normalization":
+        text = "Contributors are combined by root sum of squares in absolute ratio units."
+    else:
+        text = (
+            "Contributors are combined by root sum of squares in relative \u2030; "
+            "absolute values are converted from the combined result."
+        )
+    if is_absolute:
+        # Only this layout shows both an absolute and a relative column.
+        text += " The table shows each contributor in absolute ratio units and in relative \u2030."
+    return text
 
 
 _TYPE_ONLY_RE = re.compile(r"\s*\(Type [AB]\)$")       # "… (Type A)" at end
@@ -1021,6 +1303,21 @@ def _contributor_type_color(type_ab: str, palette=None) -> str:
     palette = palette or get_theme().palette
     index = 0 if type_ab == "A" else 1
     return palette.contributor_sequence[index]
+
+
+#: Above this share the label sits inside its bar, so it is not cut off at the
+#: 100 % end of the axis (UI/UX small defects D9).
+VARIANCE_LABEL_INSIDE_ABOVE = 85.0
+
+
+def _variance_type_legend(contributors: list, palette) -> list:
+    """(label, colour) legend entries for the GUM types present, A before B."""
+    present = {"A" if c.type_ab == "A" else "B" for c in contributors}
+    return [
+        (f"Type {kind}", _contributor_type_color(kind, palette))
+        for kind in ("A", "B")
+        if kind in present
+    ]
 
 
 def _format_variance_share(percentage: float) -> str:
@@ -1089,11 +1386,8 @@ def _render_compact_variance_bar(active: list) -> None:
             hovertemplate=f"{label}<br>%{{customdata}}<extra></extra>",
             showlegend=False,
         ))
-    # Dummy legend entries for Type A / Type B.
-    for label, color in (
-        ("Type A", palette.contributor_sequence[0]),
-        ("Type B", palette.contributor_sequence[1]),
-    ):
+    # Legend entries for the GUM types present.
+    for label, color in _variance_type_legend(active, palette):
         fig.add_trace(go.Bar(
             x=[None], y=["Variance"], orientation="h",
             marker_color=color, name=label, showlegend=True,
@@ -1112,6 +1406,29 @@ def _render_compact_variance_bar(active: list) -> None:
     fig.update_yaxes(showgrid=False, zeroline=False)
     theme.apply_to_figure(fig, profile="diagnostic")
     st.plotly_chart(fig, width="stretch", config=get_plotly_config())
+
+
+# Top and bottom margins of the variance-share chart (title room, x-axis ticks
+# and title); the figure height is these plus the bar area.
+_VARIANCE_CHART_MARGIN_TOP = 50
+_VARIANCE_CHART_MARGIN_BOTTOM = 70
+
+
+def _variance_bar_area_height(n_terms: int) -> int:
+    """Height in px of the bar area for ``n_terms`` contributors (tracker 3.10).
+
+    About 95 px for one term, 180-260 for 2-4, 300-400 for 5-8, then 45 px per
+    further term. The margins come on top, so a one-term chart is no longer
+    padded to the old 360 px minimum.
+    """
+    n = max(1, int(n_terms))
+    if n == 1:
+        return 95
+    if n <= 4:
+        return 180 + 40 * (n - 2)
+    if n <= 8:
+        return 300 + round(100 * (n - 5) / 3)
+    return 400 + 45 * (n - 8)
 
 
 def _render_detailed_variance_chart(
@@ -1133,10 +1450,18 @@ def _render_detailed_variance_chart(
     share_labels = [_format_variance_share(p) for p in shares]
     colors = [_contributor_type_color(c.type_ab, palette) for c in ordered]
 
-    max_pct = max(shares)
+    # A share of the combined variance cannot exceed 100 %, so the axis stops
+    # there (D9). Large shares carry their label inside the bar.
+    text_positions = [
+        "inside" if p > VARIANCE_LABEL_INSIDE_ABOVE else "outside" for p in shares
+    ]
     left_margin = min(320, max(180, max(len(n) for n in names) * 10))
     chart_font_size = 22
-    chart_height = max(360, 84 * len(active))
+    chart_height = (
+        _VARIANCE_CHART_MARGIN_TOP
+        + _VARIANCE_CHART_MARGIN_BOTTOM
+        + _variance_bar_area_height(len(active))
+    )
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
@@ -1145,17 +1470,17 @@ def _render_detailed_variance_chart(
         orientation="h",
         marker_color=colors,
         text=share_labels,
-        textposition="outside",
-        textfont=dict(color=palette.figure_ink, size=chart_font_size),
+        textposition=text_positions,
+        insidetextanchor="end",
+        insidetextfont=dict(color=palette.figure_paper, size=chart_font_size),
+        outsidetextfont=dict(color=palette.figure_ink, size=chart_font_size),
+        cliponaxis=False,
         customdata=share_labels,
         showlegend=False,
         hovertemplate="%{y}<br>%{customdata}<extra></extra>",
     ))
-    # Dummy legend traces for the Type A / Type B colour key.
-    for label, color in (
-        ("Type A", palette.contributor_sequence[0]),
-        ("Type B", palette.contributor_sequence[1]),
-    ):
+    # Colour key for the GUM types present only.
+    for label, color in _variance_type_legend(ordered, palette):
         fig.add_trace(go.Bar(
             x=[None], y=[names[0]], orientation="h",
             marker_color=color, name=label, showlegend=True,
@@ -1166,9 +1491,14 @@ def _render_detailed_variance_chart(
         xaxis_title="Contribution to combined variance (%)",
         yaxis_title="",
         height=chart_height,
-        margin=dict(l=left_margin, r=60, t=50, b=70),
+        margin=dict(
+            l=left_margin,
+            r=60,
+            t=_VARIANCE_CHART_MARGIN_TOP,
+            b=_VARIANCE_CHART_MARGIN_BOTTOM,
+        ),
         xaxis=dict(
-            range=[0, max_pct * 1.3],
+            range=[0, 100],
             title_font=dict(size=23),
             tickfont=dict(size=chart_font_size),
             automargin=True,
@@ -1206,8 +1536,14 @@ def _render_detailed_variance_chart(
 def _render_diagnostic_jump_actions(
     contributors: list,
     context: Optional[UncertaintyUiContext],
+    *,
+    sample=None,
 ) -> None:
-    """Render compact buttons that jump to a contributor's diagnostic panel."""
+    """Render compact buttons that jump to a contributor's diagnostic panel.
+
+    The jump carries this budget's run, so the diagnostic opens on the same
+    run, and records Budget review as the place to go back to (UX-01/02).
+    """
     if context is None:
         return
 
@@ -1239,6 +1575,8 @@ def _render_diagnostic_jump_actions(
             shared_ui.request_uncertainty_navigation(
                 "Diagnostics",
                 contributor=c.name,
+                run_key=get_sample_state_key(sample) if sample is not None else None,
+                return_view="Budget review",
             )
 
 

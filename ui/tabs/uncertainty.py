@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import streamlit as st
 
-from config.settings import sync_uncertainty_with_processing
 from ui.components.custom_ratio import get_selected_ratios
-from ui.state import get_state
+from ui.state import get_review_ratio, get_state, preferred_ratio_index, remember_review_ratio
 from ui.tabs.uncertainty_sections import shared_ui
 from ui.tabs.uncertainty_sections import view_configure
 from ui.tabs.uncertainty_sections import view_diagnostics
 from ui.tabs.uncertainty_sections import view_results
-from ui.tabs.uncertainty_sections.config_controls import (
-    reset_ssb_delta_contributor_widget_state,
-)
 from ui.tabs.uncertainty_sections.ui_context import (
     UncertaintyUiContext,
     built_in_contributors_for_context,
     resolve_ui_context,
 )
+from ui.uncertainty_sync import (
+    sync_uncertainty_config_with_processing as _shared_uncertainty_sync,
+)
 from ui.utils import (
     format_isotope_label,
+    get_sample_state_key,
     settings_changed_since_processing,
     sticky_type_multiselect,
 )
@@ -60,24 +60,13 @@ def _built_in_contributors_for_engine(
     return built_in_contributors_for_context(context, u_config, state)
 
 
-def _sync_uncertainty_config_with_processing(state) -> None:
-    """Keep persisted uncertainty settings coherent with processing settings."""
-    if not state.processing_config:
-        return
-    previous = state.uncertainty_config
-    synced = sync_uncertainty_with_processing(
-        previous, state.processing_config
-    )
-    if synced is not previous:
-        state.uncertainty_config = synced
-        if (
-            getattr(previous, "engine", "") == "ssb_delta"
-            and (
-                getattr(previous, "enable_ssb", False) != getattr(synced, "enable_ssb", False)
-                or getattr(previous, "enable_delta", False) != getattr(synced, "enable_delta", False)
-            )
-        ):
-            reset_ssb_delta_contributor_widget_state()
+def _sync_uncertainty_config_with_processing(state) -> bool:
+    """The shared sync (``ui/uncertainty_sync.py``); app_shell.run already ran it.
+
+    Kept as a defence for direct renders of this tab: in the app it finds
+    nothing to change. It never clears contributor selections (X1).
+    """
+    return _shared_uncertainty_sync(state)
 
 
 def _resolve_ratio_list(state) -> list[str]:
@@ -86,11 +75,15 @@ def _resolve_ratio_list(state) -> list[str]:
 
 
 def _default_ratio_index(state, ratio_list: list[str]) -> int:
-    if state.element_config and state.element_config.primary_ratio:
-        primary = state.element_config.primary_ratio
-        if primary in ratio_list:
-            return ratio_list.index(primary)
-    return 0
+    """The review ratio (UI/UX small defects A2), else the primary ratio, else 0.
+
+    Drops a stored ``uncertainty_ratio_select`` that is invalid or differs from
+    the review ratio, so the selectbox opens on the returned index.
+    """
+    primary = state.element_config.primary_ratio if state.element_config else None
+    return preferred_ratio_index(
+        "uncertainty_ratio_select", ratio_list, [get_review_ratio(), primary]
+    )
 
 
 def _reset_stale_subview(context: UncertaintyUiContext) -> None:
@@ -163,23 +156,31 @@ def _render_header(
     context: UncertaintyUiContext,
     u_config,
     state,
-) -> tuple[str, list[str]]:
-    """Render shared lightweight controls and return selected ratio/types."""
+):
+    """Render the ratio and type controls; return ratio, types and context slot.
+
+    The context column (engine, output mode, coverage) is only reserved here.
+    The caller fills it with ``_render_header_context`` after the view below
+    has run, because Configure changes ``state.uncertainty_config`` later in
+    the same run; reading it here showed the previous Output mode or coverage
+    for one render (UI/UX check V1.9).
+    """
     available_types = sorted(set(sample.sample_type.upper() for sample in samples))
     sample_type_options = _sample_type_options_for_context(available_types, context)
     _sync_uncertainty_type_filter(sample_type_options, context)
 
-    if st.session_state.get("uncertainty_ratio_select") not in ratio_list:
-        st.session_state.pop("uncertainty_ratio_select", None)
+    default_index = _default_ratio_index(state, ratio_list)
 
     col_ratio, col_types, col_context = st.columns([2, 2, 3])
     with col_ratio:
         selected_ratio = st.selectbox(
             "Ratio",
             options=ratio_list,
-            index=_default_ratio_index(state, ratio_list),
+            index=default_index,
             format_func=format_isotope_label,
             key="uncertainty_ratio_select",
+            on_change=remember_review_ratio,
+            args=("uncertainty_ratio_select",),
         )
 
     with col_types:
@@ -190,13 +191,19 @@ def _render_header(
         )
 
     with col_context:
-        st.markdown(f"**Engine:** {context.engine_label}")
+        context_slot = st.empty()
+
+    return selected_ratio, selected_types, context_slot
+
+
+def _render_header_context(slot, *, engine_label: str, u_config) -> None:
+    """Fill the header's context column from the configuration the views used."""
+    with slot.container():
+        st.markdown(f"**Engine:** {engine_label}")
         st.caption(
             f"Output: {_format_output_mode(u_config.output_mode)} | "
             f"Coverage: {_format_coverage(u_config)}"
         )
-
-    return selected_ratio, selected_types
 
 
 def render_uncertainty_tab() -> None:
@@ -236,6 +243,13 @@ def render_uncertainty_tab() -> None:
 
     _sync_uncertainty_config_with_processing(state)
 
+    # The per-run views open on the sidebar's run until a run is chosen in
+    # these views (UI/UX review 2026-12-14, UX-01/02).
+    sidebar_sample = getattr(state, "selected_sample", None)
+    shared_ui.sync_focus_run_with_sidebar(
+        get_sample_state_key(sidebar_sample) if sidebar_sample is not None else None
+    )
+
     ratio_list = _resolve_ratio_list(state)
     if not ratio_list:
         st.warning("No ratio data available.")
@@ -255,7 +269,7 @@ def render_uncertainty_tab() -> None:
         selected_ratio=selected_ratio_for_context,
         samples=samples,
     )
-    selected_ratio, selected_types = _render_header(
+    selected_ratio, selected_types, header_context_slot = _render_header(
         samples=samples,
         ratio_list=ratio_list,
         context=context,
@@ -283,6 +297,46 @@ def render_uncertainty_tab() -> None:
         default="Configure",
     )
 
+    view_config = state.uncertainty_config
+    _render_selected_view(
+        selected_view,
+        samples=samples,
+        selected_ratio=selected_ratio,
+        selected_types=selected_types,
+        ratio_list=ratio_list,
+        context=context,
+        state=state,
+    )
+
+    # Filled from the configuration the views ended with, so the header names
+    # the units of the views below in the same run (V1.9).
+    final_config = state.uncertainty_config
+    if final_config != view_config:
+        context = resolve_ui_context(
+            state,
+            final_config,
+            ratio_list=ratio_list,
+            selected_ratio=selected_ratio,
+            samples=samples,
+        )
+    _render_header_context(
+        header_context_slot,
+        engine_label=context.engine_label,
+        u_config=final_config,
+    )
+
+
+def _render_selected_view(
+    selected_view: str,
+    *,
+    samples,
+    selected_ratio: str,
+    selected_types: list[str],
+    ratio_list: list[str],
+    context: UncertaintyUiContext,
+    state,
+) -> None:
+    """Draw the chosen subview; Configure and Diagnostics may update the config."""
     if selected_view == "Configure":
         updated = view_configure.render_configure_view(
             samples=samples,

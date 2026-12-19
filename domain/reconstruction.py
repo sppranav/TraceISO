@@ -38,6 +38,23 @@ def restore_dataclass(cls, value):
     return cls(**value)
 
 
+def restore_processing_config(recorded):
+    """Rebuild the ``ProcessingConfig`` recorded with a processing run.
+
+    ``recorded`` is ``identity['processing']`` from
+    ``quality_metrics['processing_scientific_identity']``. Raises
+    ``ReconstructionError`` when the record does not match the current fields.
+    """
+    processing = deepcopy(recorded)
+    if not isinstance(processing, dict):
+        raise ReconstructionError('invalid_record', 'ProcessingConfig must be an object')
+    processing['drift'] = restore_dataclass(DriftConfig, processing.get('drift'))
+    processing['pb_standard_calibration'] = restore_dataclass(
+        PbStandardCalibrationConfig, processing.get('pb_standard_calibration'),
+    )
+    return restore_dataclass(ProcessingConfig, processing)
+
+
 def validate_identity_header(identity):
     """Refuse incomplete or unsupported identity envelopes before reading input."""
     if not isinstance(identity, dict) or identity.get('processing_identity_version') != 'traceiso.processing_identity.v3':
@@ -71,15 +88,17 @@ def restore_configuration(identity):
         expected_method = 'sr_natural_init_two_refinements_v1' if element.iterations > 1 else 'element_declared_single_pass'
         if identity['sr_method'] != expected_method:
             raise ReconstructionError('unsupported_version', 'Recorded correction method is unsupported')
-        processing = deepcopy(identity['processing'])
-        processing['drift'] = restore_dataclass(DriftConfig, processing['drift'])
-        processing['pb_standard_calibration'] = restore_dataclass(PbStandardCalibrationConfig, processing['pb_standard_calibration'])
-        processing = restore_dataclass(ProcessingConfig, processing)
+        processing = restore_processing_config(identity['processing'])
         uncertainty = deepcopy(identity['uncertainty'])
         if uncertainty is None:
             raise ReconstructionError('missing_input', 'An explicit uncertainty configuration is required for replay')
         uncertainty['kappa_factors'] = [restore_dataclass(KappaFactor, item) for item in uncertainty['kappa_factors']]
         uncertainty['kappa_assignments'] = restore_dataclass(KappaAssignment, uncertainty['kappa_assignments'])
+        # Added after records were first written. Its absence has one defined
+        # reading (a Tl u_abs entered for the record's active pair), which ""
+        # encodes, so older records stay replayable without guessing. Replay
+        # refuses a record whose active pair cannot be resolved.
+        uncertainty.setdefault('pb_tl_norm_ratio_u_ratio_name', '')
         uncertainty = restore_dataclass(UncertaintyConfig, uncertainty)
         customs = {}
         from config.validation import parse_custom_contributor_entries

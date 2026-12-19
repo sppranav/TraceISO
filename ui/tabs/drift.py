@@ -24,13 +24,21 @@ from ui.config_plotly import (
     PLOTLY_AXIS_TITLE_FONT_SIZE,
     PLOTLY_BASE_FONT_SIZE,
 )
+from ui.components.data_table import (
+    MISSING,
+    DataColumn,
+    cell_text,
+    render_table,
+    rows_to_csv,
+    spread_formatter,
+)
 from ui.components.workspace_ui import (
     render_status_chip,
     render_subview_nav,
     workspace_panel,
 )
 from ui.navigation import resolve_subview_selection
-from ui.state import get_state
+from ui.state import get_review_ratio, get_state
 from ui.theme import get_theme
 from ui.utils import (
     finalize_processing_run,
@@ -70,6 +78,87 @@ def _valid_drift_preview(state, ratio_name: str, preview: object) -> bool:
         and preview.get("source_token") == _drift_preview_source_token(state, ratio_name)
     )
 
+
+# DR2 (UI/UX plan 2): a preview is committed only while the form still shows
+# the settings it was run with. The source token above covers the data; this
+# covers the fit settings, normalised the way _build_drift_settings builds them.
+DRIFT_SETTINGS_CHANGED_TEXT = "Settings changed since this preview. Run Preview again."
+DRIFT_PREVIOUS_PREVIEW_TEXT = (
+    "Previous preview: shown with the settings it was run with, "
+    "not the settings now in the form."
+)
+_DRIFT_SETTING_NORMALISERS = {
+    "method": lambda value: str(value).lower(),
+    "degree": int,
+    "x_axis": str,
+    "apply_outlier_filter": bool,
+    "outlier_threshold": float,
+    "outlier_method": str,
+    "norm_mode": str,
+    "norm_standard": int,
+}
+
+
+def _normalised_drift_settings(settings: object) -> Optional[tuple]:
+    if not isinstance(settings, dict):
+        return None
+    normalised = []
+    for field_name, normalise in _DRIFT_SETTING_NORMALISERS.items():
+        if field_name not in settings:
+            normalised.append((field_name, None))
+            continue
+        try:
+            normalised.append((field_name, normalise(settings[field_name])))
+        except (TypeError, ValueError):
+            normalised.append((field_name, repr(settings[field_name])))
+    return tuple(normalised)
+
+
+def _drift_settings_differ(previewed: object, shown: object) -> bool:
+    """True when the form no longer shows the settings a preview was run with."""
+    previewed_key = _normalised_drift_settings(previewed)
+    return previewed_key is None or previewed_key != _normalised_drift_settings(shown)
+
+
+def _applied_drift_parameters_text(fit_info: object, config) -> Optional[str]:
+    """One line naming the applied drift fit, from what the stored fit records.
+
+    Each part is shown only when the fit (or, for the ratio of a legacy fit
+    and the normalisation, the committed config) records it. The degree is the
+    one actually fitted: coefficients minus one.
+    """
+    if not isinstance(fit_info, dict) or not fit_info:
+        return None
+    parts: List[str] = []
+    ratio_name = fit_info.get("ratio_name") or getattr(config, "ratio_name", None)
+    if ratio_name:
+        parts.append(format_isotope_label(str(ratio_name)))
+    method = fit_info.get("method")
+    if method:
+        method_text = str(method).lower()
+        coeffs = fit_info.get("coeffs")
+        if method_text == "polynomial" and isinstance(coeffs, (list, tuple)) and coeffs:
+            method_text = f"polynomial, degree {len(coeffs) - 1}"
+        parts.append(method_text)
+    x_axis = fit_info.get("x_axis")
+    if x_axis:
+        parts.append(f"x-axis {_get_x_axis_label(str(x_axis))}")
+    n_fit = fit_info.get("fitted_observations")
+    x_all = fit_info.get("x_all")
+    if n_fit is not None:
+        if isinstance(x_all, (list, tuple)) and len(x_all) >= int(n_fit):
+            parts.append(f"{int(n_fit)} of {len(x_all)} standards in the fit")
+        else:
+            parts.append(f"{int(n_fit)} standards in the fit")
+    norm_mode = getattr(config, "norm_mode", None)
+    if norm_mode == "average":
+        parts.append("normalized to the average of all standards")
+    elif norm_mode == "single":
+        parts.append("normalized to one selected standard")
+    if not parts:
+        return None
+    return "Applied drift correction: " + " · ".join(parts)
+
 # Drift figures contain relatively sparse data over a wide plotting area. Use
 # larger visual elements so both the on-screen view and high-resolution export
 # remain readable when scaled to a page or slide.
@@ -99,11 +188,6 @@ _DRIFT_SETTINGS_FIELDS = (
     "norm_mode",
     "norm_standard",
 )
-
-
-def _clear_drift_preview_callback() -> None:
-    """Invalidate the stored preview when any fitting parameter changes."""
-    st.session_state.pop(_DRIFT_PREVIEW_KEY, None)
 
 
 def _get_active_drift_samples(samples: List[Sample]) -> List[Sample]:
@@ -238,17 +322,47 @@ def _build_fit_quality_warnings(
     return warnings
 
 
+NO_FIT_PREVIEW_LABEL = "No fit preview"
+FIT_QUALITY_UNAVAILABLE_LABEL = "Fit quality unavailable"
+
+
 def _fit_quality_status(fit_info: Optional[Dict]) -> tuple[str, str]:
-    """Return the presentation tone and label for a drift fit."""
+    """Return the presentation tone and label for a drift fit.
+
+    With no fit at all (no preview and no committed fit for this ratio) the
+    label says so; "unavailable" is kept for a fit whose quality cannot be
+    computed (UI/UX small defects I1).
+    """
+    if not fit_info:
+        return "neutral", NO_FIT_PREVIEW_LABEL
     metrics = _compute_fit_quality_metrics(fit_info)
     r_squared = metrics["r_squared"]
     if r_squared is None:
-        return "neutral", "Fit quality unavailable"
+        return "neutral", FIT_QUALITY_UNAVAILABLE_LABEL
     if r_squared >= _DRIFT_R2_EXCELLENT:
         return "positive", f"Excellent fit · R² = {r_squared:.4f}"
     if r_squared >= _DRIFT_R2_ACCEPTABLE:
         return "warning", f"Acceptable fit · R² = {r_squared:.4f}"
     return "critical", f"Poor fit · R² = {r_squared:.4f}"
+
+
+def _time_axis_unavailable_text(n_missing: int, n_runs: int) -> str:
+    """User guidance when the drift fit cannot use a time axis (I2)."""
+    advice = "Use Run Number or Index."
+    if n_missing <= 0:
+        return f"Time axis unavailable. {advice}"
+    if n_runs and n_missing >= n_runs:
+        count = (
+            "The run lacks a readable timestamp." if n_runs == 1
+            else f"All {n_runs} runs lack readable timestamps."
+        )
+    else:
+        of_total = f" of {n_runs} runs" if n_runs else (" run" if n_missing == 1 else " runs")
+        count = (
+            f"1{of_total} lacks a readable timestamp." if n_missing == 1
+            else f"{n_missing}{of_total} lack readable timestamps."
+        )
+    return f"Time axis unavailable. {count} {advice}"
 
 
 def _corrected_standard_mean_stats(
@@ -353,6 +467,26 @@ def _get_reference_standards(
     return valid_standards
 
 
+def _drift_ratio_differs_note(
+    drift_ratio: Optional[str],
+    ratio_list: List[str],
+    review_ratio: Optional[str],
+    fallback_ratio: str,
+) -> Optional[str]:
+    """Note that Drift is fitted on another ratio than Results shows (UI/UX small defects A2).
+
+    Results opens on the review ratio when it is active, else on
+    ``fallback_ratio`` (its own default). Nothing is said when they agree.
+    """
+    results_ratio = review_ratio if review_ratio in ratio_list else fallback_ratio
+    if not drift_ratio or not results_ratio or drift_ratio == results_ratio:
+        return None
+    return (
+        f"Drift is fitted on {format_isotope_label(drift_ratio)}; "
+        f"Results shows {format_isotope_label(results_ratio)}."
+    )
+
+
 def render_drift_tab() -> None:
     """Render the Instrumental Drift tab."""
     state = get_state()
@@ -375,11 +509,8 @@ def render_drift_tab() -> None:
     drift_enabled = state.processing_config.drift.enabled
     if not drift_enabled:
         st.info(
-            "Drift correction is **not applied** to the current results. "
-            "You can still fit and review the drift model below; when you are "
-            "satisfied, use **Apply drift correction and reprocess** to enable it. "
-            "This is a review-only view — nothing here changes the reduced data "
-            "until you commit."
+            "Drift correction is **off**. Preview a fit without changing results; "
+            "select **Apply drift correction and reprocess** to commit it."
         )
 
     # Ratio selector - use selected ratios from Session Configuration
@@ -406,6 +537,13 @@ def render_drift_tab() -> None:
         key="drift_ratio_select",
         help="Ratio used to fit the instrumental drift model from the standard sequence and to preview the corrected run.",
     )
+    # Drift keeps its own ratio, a fit setting (UI/UX small defects A2); say
+    # when it differs from the ratio Results opens on.
+    review_note = _drift_ratio_differs_note(
+        selected_ratio, ratio_list, get_review_ratio(), ratio_list[default_idx]
+    )
+    if review_note:
+        st.caption(review_note)
 
     preview = st.session_state.get(_DRIFT_PREVIEW_KEY)
     if preview and not _valid_drift_preview(state, selected_ratio, preview):
@@ -421,14 +559,16 @@ def render_drift_tab() -> None:
             eyebrow="1 · Fit",
             key="drift_settings_panel",
         ):
-            _render_settings(state, selected_ratio)
+            preview_stale, shown_settings = _render_settings(state, selected_ratio)
     with col_preview:
         with workspace_panel(
             "Pre / post correction",
             eyebrow="2 · Preview",
             key="drift_preview_panel",
         ):
-            plot_data = _render_preview_plot(state, selected_ratio, preview)
+            plot_data = _render_preview_plot(
+                state, selected_ratio, preview, preview_stale=bool(preview_stale)
+            )
 
     # Details are rendered below the side-by-side layout in a single full-width column.
     if plot_data:
@@ -437,11 +577,23 @@ def render_drift_tab() -> None:
             eyebrow="3 · Review",
             key="drift_details_panel",
         ):
-            _render_preview_details(state, selected_ratio, preview, plot_data)
+            _render_preview_details(
+                state,
+                selected_ratio,
+                preview,
+                plot_data,
+                preview_stale=bool(preview_stale),
+                form_settings=shown_settings,
+            )
 
 
-def _render_settings(state, ratio_name: str) -> None:
-    """Render drift correction settings."""
+def _render_settings(state, ratio_name: str) -> tuple[bool, Dict[str, object]]:
+    """Render drift correction settings.
+
+    Returns whether an open preview is stale (the form no longer shows the
+    settings it was run with, DR2; the commit is then disabled) and the
+    settings the form shows.
+    """
     config = state.processing_config.drift
     time_debug = get_time_axis_debug_info(
         state.result.samples if state.has_result else []
@@ -462,7 +614,6 @@ def _render_settings(state, ratio_name: str) -> None:
         options=["Linear", "Polynomial"],
         index=["linear", "polynomial"].index(method_value),
         key="drift_method",
-        on_change=_clear_drift_preview_callback,
         help=(
             "Empirical drift model fitted to standards. "
             "Linear suits near-constant drift, and polynomial captures "
@@ -486,7 +637,6 @@ def _render_settings(state, ratio_name: str) -> None:
             max_value=_max_degree,
             value=min(config.degree, _max_degree),
             key="drift_degree",
-            on_change=_clear_drift_preview_callback,
             help=(
                 f"Polynomial order of the drift fit (max {_max_degree} for "
                 f"{_n_stds} active standard{'s' if _n_stds != 1 else ''}). "
@@ -502,33 +652,30 @@ def _render_settings(state, ratio_name: str) -> None:
         options=x_axis_options,
         index=x_axis_values.index(x_axis_value),
         key="drift_x_axis",
-        on_change=_clear_drift_preview_callback,
         help=(
             "Use run number, sequence index, or elapsed minutes from the "
             "first sample when timestamps are available in file metadata."
         ),
     )
 
-    if has_time_axis:
-        st.caption(
-            f"Time-axis debug: available. First sample time = {time_debug.get('first_timestamp', 'unknown')}."
-        )
-    else:
-        missing_samples = time_debug.get("missing_samples", [])
-        missing_preview = ", ".join(missing_samples[:3])
-        if len(missing_samples) > 3:
-            missing_preview += ", ..."
-        suffix = f" Missing: {missing_preview}." if missing_preview else ""
-        st.caption(
-            f"Time-axis debug: unavailable. {time_debug.get('reason', 'Unknown reason.')}{suffix}"
-        )
+    # User guidance instead of debug text (I2): nothing when the time axis
+    # is available; otherwise what to use, with the affected runs on request.
+    if not has_time_axis:
+        missing_samples = list(time_debug.get("missing_samples") or [])
+        n_runs = len(state.result.samples) if state.has_result else 0
+        st.caption(_time_axis_unavailable_text(len(missing_samples), n_runs))
+        if missing_samples:
+            with st.expander(
+                f"Runs without a readable timestamp ({len(missing_samples)})",
+                expanded=False,
+            ):
+                st.caption(", ".join(str(name) for name in missing_samples))
 
     # Outlier filter toggle (classic standard-deviation rejection on standard means)
     apply_outlier = st.checkbox(
         "Apply standard deviation outlier rejection to standards before fitting",
         value=config.apply_outlier_filter,
         key="drift_outlier_filter",
-        on_change=_clear_drift_preview_callback,
         help="Exclude anomalous standard measurements before fitting the empirical drift trend so single bad standards do not anchor the correction.",
     )
 
@@ -541,7 +688,6 @@ def _render_settings(state, ratio_name: str) -> None:
             value=config.outlier_threshold,
             step=0.1,
             key="drift_outlier_threshold",
-            on_change=_clear_drift_preview_callback,
             help="Threshold (in sigma) applied to the standard means before the drift fit is calculated.",
         )
     else:
@@ -638,11 +784,23 @@ def _render_settings(state, ratio_name: str) -> None:
             st.session_state.pop(_DRIFT_PREVIEW_KEY, None)
             st.rerun()
 
+    preview_stale = False
     if has_preview:
-        render_status_chip(
-            "Preview ready · review, then commit",
-            tone="warning",
+        preview_stale = _drift_settings_differ(
+            (st.session_state.get(_DRIFT_PREVIEW_KEY) or {}).get("settings"),
+            drift_settings,
         )
+        if preview_stale:
+            render_status_chip(
+                "Previous preview · settings changed",
+                tone="warning",
+            )
+            st.warning(DRIFT_SETTINGS_CHANGED_TEXT)
+        else:
+            render_status_chip(
+                "Preview ready · review, then commit",
+                tone="warning",
+            )
         commit_label = (
             "Commit Drift Correction"
             if config.enabled
@@ -653,12 +811,18 @@ def _render_settings(state, ratio_name: str) -> None:
             type="primary",
             width="stretch",
             key="commit_drift_top",
+            disabled=preview_stale,
             help=(
-                "Re-runs the canonical processing pipeline with this fit. "
-                "No round trip through Session Configuration."
+                DRIFT_SETTINGS_CHANGED_TEXT
+                if preview_stale
+                else (
+                    "Re-runs the canonical processing pipeline with this fit. "
+                    "No round trip through Session Configuration."
+                )
             ),
         ):
-            _apply_drift(state, ratio_name)
+            _apply_drift(state, ratio_name, form_settings=drift_settings)
+    return preview_stale, drift_settings
 
 
 def _preview_drift(state, ratio_name: str, drift_settings: Dict[str, object]) -> None:
@@ -708,8 +872,14 @@ def _preview_drift(state, ratio_name: str, drift_settings: Dict[str, object]) ->
     }
 
 
-def _apply_drift(state, ratio_name: str) -> None:
-    """Commit the previewed drift correction by updating config and re-processing."""
+def _apply_drift(
+    state, ratio_name: str, *, form_settings: Optional[Dict[str, object]] = None
+) -> None:
+    """Commit the previewed drift correction by updating config and re-processing.
+
+    With ``form_settings`` (the settings the form shows), the commit is refused
+    unless they equal the previewed ones, so what is applied is what was seen.
+    """
     preview = st.session_state.get(_DRIFT_PREVIEW_KEY)
     if preview is None:
         st.error("No drift preview to apply. Run Preview first.")
@@ -717,6 +887,11 @@ def _apply_drift(state, ratio_name: str) -> None:
     if not _valid_drift_preview(state, ratio_name, preview):
         st.session_state.pop(_DRIFT_PREVIEW_KEY, None)
         st.error("This drift preview is no longer current. Run Preview again before committing.")
+        return
+    if form_settings is not None and _drift_settings_differ(
+        preview.get("settings"), form_settings
+    ):
+        st.error(DRIFT_SETTINGS_CHANGED_TEXT)
         return
 
     candidate_config = copy.deepcopy(state.processing_config)
@@ -734,17 +909,30 @@ def _apply_drift(state, ratio_name: str) -> None:
         from domain.processing_service import process_samples
         from ui.diagnostics import timed
 
+        from ui.uncertainty_sync import (
+            sync_uncertainty_config_with_processing,
+            synchronized_uncertainty_config,
+        )
+
+        # The third processing entry point uses the same synchronized
+        # uncertainty settings as Execute (X1, R6). The candidate differs from
+        # the committed processing settings only in its drift fields. Nothing
+        # is written to the session unless the commit succeeds.
+        candidate_uncertainty = (
+            synchronized_uncertainty_config(state) or state.uncertainty_config
+        )
         candidate_samples = copy.deepcopy(state.samples)
         with st.spinner("Re-running processing pipeline with drift correction..."):
             result = timed("Data reduction")(process_samples)(
                 candidate_samples,
                 state.element_config,
                 candidate_config,
-                uncertainty_config=state.uncertainty_config,
+                uncertainty_config=candidate_uncertainty,
                 profile_defaults=state.uncertainty_profile_defaults,
                 cycle_ranges=get_cycle_ranges(state),
             )
         state.processing_config = candidate_config
+        sync_uncertainty_config_with_processing(state)
         state.samples = candidate_samples
         finalize_processing_run(state, result)
         st.success("Drift correction committed via the canonical pipeline.")
@@ -758,9 +946,17 @@ def _apply_drift(state, ratio_name: str) -> None:
 
 
 def _render_preview_plot(
-    state, ratio_name: str, preview: Optional[dict] = None
+    state,
+    ratio_name: str,
+    preview: Optional[dict] = None,
+    *,
+    preview_stale: bool = False,
 ) -> Optional[dict]:
-    """Render combined before/after preview plot. Returns plot data for details rendering."""
+    """Render combined before/after preview plot. Returns plot data for details rendering.
+
+    ``preview_stale`` labels an open preview whose settings the form no longer
+    shows (DR2); it is still drawn, as the previous preview.
+    """
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     from domain.ratio_selection import get_best_pre_drift_ratio_data
@@ -887,9 +1083,14 @@ def _render_preview_plot(
     if preview:
         preview_samples = preview["samples"]
         fit_info = preview["fit_info"]
+        if preview_stale:
+            st.caption(DRIFT_PREVIOUS_PREVIEW_TEXT)
     elif config.enabled:
         # Fallback: Show the currently applied drift correction
         current_fit = result.quality_metrics.get("drift_fit_info")
+        applied_text = _applied_drift_parameters_text(current_fit, config)
+        if applied_text:
+            st.caption(applied_text)
 
         if current_fit:
             # Verify if this fit info belongs to the current ratio
@@ -929,6 +1130,12 @@ def _render_preview_plot(
     x_std_before = []
     y_std_before = []
     err_std_before = []
+    id_std_before = []
+    # Every standard's x position and identity, so the excluded-standard and
+    # residual traces (x positions from the fit) can name their run.
+    standard_points = []
+    # The same positions with run and name kept apart, for the DR1 table.
+    standard_runs = []
 
     for std in standards:
         x_val = before_x_map.get(id(std), float(std.run_number))
@@ -941,14 +1148,18 @@ def _render_preview_plot(
             sample_key=get_sample_state_key(std),
             cycle_ranges=cycle_ranges,
         )
+        standard_points.append((x_val, _drift_hover_identity(std)))
+        standard_runs.append((x_val, getattr(std, "run_number", "—"), std.name))
         if len(before_vals) > 0:
             x_std_before.append(x_val)
             y_std_before.append(float(np.nanmean(before_vals)))
             err_std_before.append(_error_bar_halfwidth(before_vals))
+            id_std_before.append(_drift_hover_identity(std))
 
     x_std_after = []
     y_std_after = []
     err_std_after = []
+    id_std_after = []
     x_smp_before = []
     y_smp_before = []
     text_smp_before = []
@@ -968,7 +1179,7 @@ def _render_preview_plot(
         if len(before_vals) > 0:
             x_smp_before.append(x_val)
             y_smp_before.append(float(np.nanmean(before_vals)))
-            text_smp_before.append(smp.name)
+            text_smp_before.append(_drift_hover_identity(smp))
 
     if fit_info and preview_samples:
         after_x_map = _build_sample_x_map(preview_samples, x_axis)
@@ -989,6 +1200,7 @@ def _render_preview_plot(
                     x_std_after.append(x_val)
                     y_std_after.append(float(np.nanmean(after_vals)))
                     err_std_after.append(_error_bar_halfwidth(after_vals))
+                    id_std_after.append(_drift_hover_identity(std))
         for smp in preview_unknowns:
             x_val = after_x_map.get(id(smp), float(smp.run_number))
             if ratio_name in smp.drift_corrected_ratios:
@@ -1002,7 +1214,7 @@ def _render_preview_plot(
                 if len(after_vals) > 0:
                     x_smp_after.append(x_val)
                     y_smp_after.append(float(np.nanmean(after_vals)))
-                    text_smp_after.append(smp.name)
+                    text_smp_after.append(_drift_hover_identity(smp))
 
     # D1: permil-deviation transformation — convert absolute ratios to ‰ deviation
     # from the session mean so the drift profile is visible at readable scale.
@@ -1097,11 +1309,50 @@ def _render_preview_plot(
             y_ci_upper = (_yfit_arr + _hw_display).tolist()
             y_ci_lower = (_yfit_arr - _hw_display).tolist()
 
+    # The residual row exists only when residuals are actually drawn: before a
+    # fit, an empty row would take its height and, with the shared x-axis, the
+    # tick labels and title of the panel above (UI/UX small defects C1).
+    residuals: Optional[np.ndarray] = None
+    residual_x: Optional[np.ndarray] = None
+    if (
+        show_residuals
+        and fit_info
+        and fit_info.get("coeffs")
+        and "x_data" in fit_info
+        and "y_data" in fit_info
+    ):
+        x_data = np.array(fit_info.get("x_data", []), dtype=float)
+        y_data = np.array(absolute_fit_series.get("y_data", []), dtype=float)
+        if len(x_data) and len(y_data):
+            residual_x = x_data
+            residuals = _compute_display_residuals(
+                x_data=x_data,
+                y_data_absolute=y_data,
+                fit_info=fit_info,
+                permil_mode=permil_mode,
+                reference_mean=ref_mean,
+            )
+    residuals_drawn = residuals is not None
+
+    # Hover text (C3): the run's name and number, the x-axis label, the ratio
+    # and correction stage, and ‰ in permil mode.
+    x_label = _get_x_axis_label(x_axis)
+    ratio_hover = format_isotope_label(ratio_name)
+    y_hover = "%{y:.3f} ‰" if permil_mode and ref_mean else "%{y:.6f}"
+
+    def _hover(stage: str, *, note: str = "") -> str:
+        lines = ["<b>%{customdata[0]}</b>%{customdata[1]}"]
+        if note:
+            lines.append(note)
+        lines.append(f"{x_label}: %{{x}}")
+        lines.append(f"{ratio_hover} {stage}: {y_hover}")
+        return "<br>".join(lines) + "<extra></extra>"
+
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        row_heights=[0.78, 0.22] if show_residuals else [1.0, 0.001],
+        row_heights=[0.78, 0.22] if residuals_drawn else [1.0, 0.001],
         vertical_spacing=0.06,
     )
 
@@ -1140,7 +1391,8 @@ def _render_preview_plot(
                     thickness=1.2,
                     width=3,
                 ),
-                hovertemplate="<b>Standard</b><br>X: %{x}<br>Before: %{y:.6f}<extra></extra>",
+                customdata=id_std_before,
+                hovertemplate=_hover("before drift correction"),
             ),
             row=1,
             col=1,
@@ -1150,7 +1402,7 @@ def _render_preview_plot(
                 go.Scatter(
                     x=x_smp_before,
                     y=y_smp_before,
-                    text=text_smp_before,
+                    customdata=text_smp_before,
                     mode="markers",
                     marker=dict(
                         color=smp_color,
@@ -1159,7 +1411,7 @@ def _render_preview_plot(
                         opacity=1.0,
                     ),
                     name="Samples (Before)",
-                    hovertemplate="<b>%{text}</b><br>X: %{x}<br>Before: %{y:.6f}<extra></extra>",
+                    hovertemplate=_hover("before drift correction"),
                 ),
                 row=1,
                 col=1,
@@ -1270,7 +1522,11 @@ def _render_preview_plot(
                             line=dict(width=1.3),
                         ),
                         name="Excluded Standards",
-                        hovertemplate="<b>Excluded standard</b><br>X: %{x}<br>Before: %{y:.6f}<extra></extra>",
+                        customdata=_standard_identities_at(x_outliers, standard_points),
+                        hovertemplate=_hover(
+                            "before drift correction",
+                            note="Standard excluded from the fit",
+                        ),
                     ),
                     row=1,
                     col=1,
@@ -1297,7 +1553,8 @@ def _render_preview_plot(
                     thickness=1.2,
                     width=3,
                 ),
-                hovertemplate="<b>Standard</b><br>X: %{x}<br>After: %{y:.6f}<extra></extra>",
+                customdata=id_std_after,
+                hovertemplate=_hover("after drift correction"),
             ),
             row=1,
             col=1,
@@ -1307,7 +1564,7 @@ def _render_preview_plot(
                 go.Scatter(
                     x=x_smp_after,
                     y=y_smp_after,
-                    text=text_smp_after,
+                    customdata=text_smp_after,
                     mode="markers",
                     marker=dict(
                         color=smp_color,
@@ -1316,7 +1573,7 @@ def _render_preview_plot(
                         opacity=1.0,
                     ),
                     name="Samples (After)",
-                    hovertemplate="<b>%{text}</b><br>X: %{x}<br>After: %{y:.6f}<extra></extra>",
+                    hovertemplate=_hover("after drift correction"),
                 ),
                 row=1,
                 col=1,
@@ -1373,83 +1630,68 @@ def _render_preview_plot(
                     col=1,
                 )
 
-    if (
-        show_residuals
-        and fit_info
-        and fit_info.get("coeffs")
-        and "x_data" in fit_info
-        and "y_data" in fit_info
-    ):
-        x_data = np.array(fit_info.get("x_data", []), dtype=float)
-        y_data = np.array(absolute_fit_series.get("y_data", []), dtype=float)
-        if len(x_data) and len(y_data):
-            residuals = _compute_display_residuals(
-                x_data=x_data,
-                y_data_absolute=y_data,
-                fit_info=fit_info,
-                permil_mode=permil_mode,
-                reference_mean=ref_mean,
-            )
-            # D4: color residuals outside ±2σ to highlight leverage points
-            _res_sd = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else 0.0
-            _outlier_res = (
-                np.abs(residuals) > 2.0 * _res_sd
-                if _res_sd > 0
-                else np.zeros(len(residuals), dtype=bool)
-            )
-            _colors_res = [
-                palette.layer_excluded if o else smp_color for o in _outlier_res
-            ]
-            fig.add_trace(
-                go.Scatter(
-                    x=x_data,
-                    y=residuals,
-                    mode="markers",
-                    marker=dict(
-                        color=_colors_res,
-                        size=_DRIFT_SAMPLE_MARKER_SIZE,
-                        symbol="circle",
-                    ),
-                    name="Residuals",
-                    showlegend=False,
-                    hovertemplate=(
-                        "<b>Residual</b><br>X: %{x}<br>Residual: %{y:.3f} ‰<extra></extra>"
-                        if permil_mode
-                        else "<b>Residual</b><br>X: %{x}<br>Residual: %{y:.6e}<extra></extra>"
-                    ),
+    if residuals_drawn:
+        # D4: color residuals outside ±2σ to highlight leverage points
+        _res_sd = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else 0.0
+        _outlier_res = (
+            np.abs(residuals) > 2.0 * _res_sd
+            if _res_sd > 0
+            else np.zeros(len(residuals), dtype=bool)
+        )
+        _colors_res = [
+            palette.layer_excluded if o else smp_color for o in _outlier_res
+        ]
+        fig.add_trace(
+            go.Scatter(
+                x=residual_x,
+                y=residuals,
+                mode="markers",
+                marker=dict(
+                    color=_colors_res,
+                    size=_DRIFT_SAMPLE_MARKER_SIZE,
+                    symbol="circle",
                 ),
+                name="Residuals",
+                showlegend=False,
+                customdata=_standard_identities_at(residual_x, standard_points),
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b>%{customdata[1]}<br>"
+                    f"{x_label}: %{{x}}<br>"
+                    f"Residual of {ratio_hover}: "
+                    + ("%{y:.3f} ‰" if permil_mode and ref_mean else "%{y:.6e}")
+                    + "<extra></extra>"
+                ),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_hline(
+            y=0, line_color=palette.figure_ink, line_width=1, row=2, col=1
+        )
+        if _res_sd > 0:
+            fig.add_hline(
+                y=2 * _res_sd,
+                line_color=palette.guide_bounds,
+                line_width=0.8,
+                line_dash="dot",
                 row=2,
                 col=1,
             )
             fig.add_hline(
-                y=0, line_color=palette.figure_ink, line_width=1, row=2, col=1
+                y=-2 * _res_sd,
+                line_color=palette.guide_bounds,
+                line_width=0.8,
+                line_dash="dot",
+                row=2,
+                col=1,
             )
-            if _res_sd > 0:
-                fig.add_hline(
-                    y=2 * _res_sd,
-                    line_color=palette.guide_bounds,
-                    line_width=0.8,
-                    line_dash="dot",
-                    row=2,
-                    col=1,
-                )
-                fig.add_hline(
-                    y=-2 * _res_sd,
-                    line_color=palette.guide_bounds,
-                    line_width=0.8,
-                    line_dash="dot",
-                    row=2,
-                    col=1,
-                )
 
     # Apply the shared theme first so plot-specific controls below (such as
     # the optional grid) take precedence over the profile defaults.
     theme.apply_to_figure(fig, profile="timeseries")
 
-    x_label = _get_x_axis_label(x_axis)
-
     fig.update_layout(
-        height=DRIFT_PREVIEW_HEIGHT if show_residuals else DRIFT_PREVIEW_COMPACT_HEIGHT,
+        height=DRIFT_PREVIEW_HEIGHT if residuals_drawn else DRIFT_PREVIEW_COMPACT_HEIGHT,
         showlegend=True,
         legend=dict(
             orientation="v",
@@ -1498,9 +1740,9 @@ def _render_preview_plot(
         showline=True,
         tickfont=dict(size=_DRIFT_TICK_FONT_SIZE),
         title_font=dict(size=_DRIFT_AXIS_TITLE_FONT_SIZE),
-        visible=show_residuals,
+        visible=residuals_drawn,
     )
-    if not show_residuals:
+    if not residuals_drawn:
         fig.update_xaxes(
             row=1,
             col=1,
@@ -1523,6 +1765,15 @@ def _render_preview_plot(
         ),
     )
 
+    if fit_info:
+        _render_drift_standards_table(
+            fit_info,
+            absolute_fit_series.get("y_all"),
+            standard_runs,
+            x_axis=str(fit_info.get("x_axis") or x_axis),
+            ratio_name=ratio_name,
+        )
+
     # Return plot data to be rendered at full width
     return {
         "fit_info": fit_info,
@@ -1535,7 +1786,13 @@ def _render_preview_plot(
 
 
 def _render_preview_details(
-    state, ratio_name: str, preview: Optional[dict], data: dict
+    state,
+    ratio_name: str,
+    preview: Optional[dict],
+    data: dict,
+    *,
+    preview_stale: bool = False,
+    form_settings: Optional[Dict[str, object]] = None,
 ) -> None:
     """Render full-width details below the preview plot (equation, summary table, statistics, commit buttons)."""
     fit_info = data["fit_info"]
@@ -1574,10 +1831,17 @@ def _render_preview_details(
     if fit_info:
         if preview:
             st.divider()
-            render_status_chip(
-                "Preview ready · you have reviewed the fit above",
-                tone="warning",
-            )
+            if preview_stale:
+                render_status_chip(
+                    "Previous preview · settings changed",
+                    tone="warning",
+                )
+                st.warning(DRIFT_SETTINGS_CHANGED_TEXT)
+            else:
+                render_status_chip(
+                    "Preview ready · you have reviewed the fit above",
+                    tone="warning",
+                )
             commit_label = (
                 "Commit Drift Correction"
                 if config.enabled
@@ -1588,13 +1852,18 @@ def _render_preview_details(
                 type="primary",
                 width="stretch",
                 key="commit_drift_details",
+                disabled=preview_stale,
                 help=(
-                    "Re-runs the canonical processing pipeline with this fit. "
-                    "Same action as the button in Drift correction settings — "
-                    "placed here so you can commit without scrolling back up."
+                    DRIFT_SETTINGS_CHANGED_TEXT
+                    if preview_stale
+                    else (
+                        "Re-runs the canonical processing pipeline with this fit. "
+                        "Same action as the button in Drift correction settings — "
+                        "placed here so you can commit without scrolling back up."
+                    )
                 ),
             ):
-                _apply_drift(state, ratio_name)
+                _apply_drift(state, ratio_name, form_settings=form_settings)
         else:
             render_status_chip("Drift correction active", tone="positive")
             st.caption(
@@ -1602,7 +1871,7 @@ def _render_preview_details(
             )
     else:
         render_status_chip(
-            "Run a preview to review and commit this fit",
+            "Select Run Preview to inspect fit quality and residuals.",
             tone="neutral",
         )
 
@@ -1803,7 +2072,6 @@ def _render_drift_summary_table(
     'Before' columns come from *standards* / *samples* (committed result).
     'After' columns come from *preview_standards* / *preview_samples* (preview).
     """
-    import pandas as pd
     from domain.ratio_selection import get_best_pre_drift_ratio_data
 
     if not fit_info:
@@ -1889,24 +2157,18 @@ def _render_drift_summary_table(
         rows.append(
             {
                 "Sample": std.name,
+                "Run": std.run_number,
                 "Type": "STD",
-                f"{ratio_name}": f"{before_mean:.6f}",
-                "2SD": f"{2 * before_sd:.6f}" if np.isfinite(before_sd) else "Unavailable",
-                "2SE": f"{2 * before_se:.6f}" if np.isfinite(before_se) else "Unavailable",
+                ratio_name: before_mean,
+                "2SD": 2 * before_sd,
+                "2SE": float(2 * before_se),
                 "n": n,
-                "RSD (%)": f"{before_rsd:.4f}" if np.isfinite(before_rsd) else "Unavailable",
-                "Predicted Drift": f"{predicted_drift:.6f}"
-                if not np.isnan(predicted_drift)
-                else "—",
-                "Correction Factor": f"{correction_factor:.6f}"
-                if not np.isnan(correction_factor)
-                else "—",
-                f"Drift Corrected {ratio_name}": f"{after_mean:.6f}"
-                if not np.isnan(after_mean)
-                else "—",
-                "Drift Corrected RSD (%)": f"{after_rsd:.4f}"
-                if not np.isnan(after_rsd)
-                else "—",
+                "n_total": ratio_data.n_total,
+                "RSD (%)": before_rsd,
+                "Predicted Drift": predicted_drift,
+                "Correction Factor": correction_factor,
+                f"Drift Corrected {ratio_name}": after_mean,
+                "Drift Corrected RSD (%)": after_rsd,
             }
         )
 
@@ -1968,36 +2230,281 @@ def _render_drift_summary_table(
         rows.append(
             {
                 "Sample": smp.name,
+                "Run": smp.run_number,
                 "Type": "SMP",
-                f"{ratio_name}": f"{before_mean:.6f}",
-                "2SD": f"{2 * before_sd:.6f}" if np.isfinite(before_sd) else "Unavailable",
-                "2SE": f"{2 * before_se:.6f}" if np.isfinite(before_se) else "Unavailable",
+                ratio_name: before_mean,
+                "2SD": 2 * before_sd,
+                "2SE": float(2 * before_se),
                 "n": n,
-                "RSD (%)": f"{before_rsd:.4f}" if np.isfinite(before_rsd) else "Unavailable",
-                "Predicted Drift": f"{predicted_drift:.6f}"
-                if not np.isnan(predicted_drift)
-                else "—",
-                "Correction Factor": f"{correction_factor:.6f}"
-                if not np.isnan(correction_factor)
-                else "—",
-                f"Drift Corrected {ratio_name}": f"{after_mean:.6f}"
-                if not np.isnan(after_mean)
-                else "—",
-                "Drift Corrected RSD (%)": f"{after_rsd:.4f}"
-                if not np.isnan(after_rsd)
-                else "—",
+                "n_total": ratio_data.n_total,
+                "RSD (%)": before_rsd,
+                "Predicted Drift": predicted_drift,
+                "Correction Factor": correction_factor,
+                f"Drift Corrected {ratio_name}": after_mean,
+                "Drift Corrected RSD (%)": after_rsd,
             }
         )
 
     if rows:
-        df = pd.DataFrame(rows)
         st.caption("**Drift Correction Summary Table**")
-        st.dataframe(df, width="stretch", hide_index=True)
+        # Run order (owner decision 2026-12-17). Predicted drift and the
+        # correction factor are not in the Export files, hence the CSV.
+        render_table(
+            drift_summary_columns(rows, ratio_name),
+            drift_summary_display_rows(rows),
+            key="drift_summary_table",
+            csv_name=f"drift_summary_{ratio_name.replace('/', '_')}.csv",
+            csv_data=rows_to_csv(drift_summary_csv_columns(rows, ratio_name), rows),
+        )
+
+
+#: Display-only key of the C12 cycle counts ("29 / 30").
+DRIFT_SUMMARY_CYCLES_KEY = "_cycles"
+
+
+def drift_summary_display_rows(rows: List[Dict]) -> List[Dict]:
+    """C12 rows with the accepted and recorded counts paired for one screen column."""
+    return [
+        {**row, DRIFT_SUMMARY_CYCLES_KEY: (row.get("n"), row.get("n_total"))}
+        for row in rows
+    ]
+
+
+def _drift_summary_columns(
+    rows: List[Dict], ratio_name: str, cycles: List[DataColumn]
+) -> List[DataColumn]:
+    if not rows:
+        return []
+    ratio_label = format_isotope_label(ratio_name)
+    # Cycle spreads keep the Results Summary Table digits (owner decision 2026-12-18).
+    return [
+        DataColumn("Sample", "Sample", kind="sample"),
+        DataColumn("Run", "Run", kind="run"),
+        DataColumn("Type", "Type", kind="type"),
+        DataColumn(ratio_name, ratio_label, kind="ratio"),
+        DataColumn("2SD", "2 SD of cycles", kind="working", fmt=spread_formatter("ratio")),
+        DataColumn("2SE", "2 SE of mean", kind="working", fmt=spread_formatter("ratio")),
+        *cycles,
+        DataColumn("RSD (%)", "RSD (%)", kind="percent"),
+        DataColumn("Predicted Drift", "Predicted Drift", kind="ratio"),
+        DataColumn("Correction Factor", "Correction Factor", kind="ratio"),
+        DataColumn(f"Drift Corrected {ratio_name}", f"Drift Corrected {ratio_label}", kind="ratio"),
+        DataColumn("Drift Corrected RSD (%)", "Drift Corrected RSD (%)", kind="percent"),
+    ]
+
+
+def drift_summary_columns(rows: List[Dict], ratio_name: str) -> List[DataColumn]:
+    """Screen columns of the Drift Correction Summary Table (C12).
+
+    Expects :func:`drift_summary_display_rows`, which pairs the counts.
+    """
+    return _drift_summary_columns(rows, ratio_name, [
+        DataColumn(DRIFT_SUMMARY_CYCLES_KEY, "Cycles, accepted / recorded", kind="count"),
+    ])
+
+
+def drift_summary_csv_columns(rows: List[Dict], ratio_name: str) -> List[DataColumn]:
+    """CSV columns of C12: the counts as two integer columns, named as in Results."""
+    return _drift_summary_columns(rows, ratio_name, [
+        DataColumn("n", "Accepted cycles", kind="count"),
+        DataColumn("n_total", "Recorded cycles", kind="count"),
+    ])
 
 
 def _build_sample_x_map(samples: List[Sample], x_axis: str) -> Dict[int, float]:
     """Build a per-sample x-coordinate map consistent with drift math."""
     return build_drift_x_value_map(samples, x_axis)
+
+
+def _drift_hover_identity(sample: Sample) -> List[str]:
+    """``customdata`` row for a drift hover: the run's name and " · Run N"."""
+    run = getattr(sample, "run_number", None)
+    return [str(sample.name), f" · Run {run}" if run is not None else ""]
+
+
+def _standard_indices_at(xs, positions) -> List[List[int]]:
+    """For each x, the indices of the standards plotted at that position.
+
+    Indices are returned in their original order. A non-finite x is compared
+    with every position (and ``np.isclose`` matches none).
+    """
+    # Same match as ``np.isclose(px, x, rtol=1e-9, atol=1e-9)`` per pair, but
+    # through a sorted index: candidates come from a binary search on a
+    # slightly wider window and are then confirmed with ``np.isclose``, so the
+    # cost grows as n log n rather than n x m (review P2-03; a 1000-standard
+    # session took seconds per trace with the pairwise scan).
+    rtol = atol = 1e-9
+    positions = np.asarray([float(px) for px in positions], dtype=float)
+    order = np.argsort(positions, kind="stable")
+    sorted_positions = positions[order]
+    found: List[List[int]] = []
+    for x in np.asarray(xs if xs is not None else [], dtype=float):
+        if np.isfinite(x):
+            tolerance = 2.0 * (atol + rtol * abs(float(x)))
+            lo = int(np.searchsorted(sorted_positions, x - tolerance, side="left"))
+            hi = int(np.searchsorted(sorted_positions, x + tolerance, side="right"))
+            candidates = np.sort(order[lo:hi])
+        else:
+            candidates = np.arange(len(positions))
+        found.append([
+            int(i)
+            for i in candidates
+            if np.isclose(positions[int(i)], float(x), rtol=rtol, atol=atol)
+        ])
+    return found
+
+
+def _standard_identities_at(xs, standard_points) -> List[List[str]]:
+    """Hover identities for x positions taken from the fit (excluded standards, residuals).
+
+    ``standard_points`` holds ``(x, identity)`` for every standard on the plot.
+    Standards sharing one x position are listed together; a position matching
+    no standard reads "Standard" rather than a guessed name.
+    """
+    rows: List[List[str]] = []
+    for indices in _standard_indices_at(xs, [px for px, _identity in standard_points]):
+        matches = [standard_points[i][1] for i in indices]
+        if len(matches) == 1:
+            rows.append(list(matches[0]))
+        elif matches:
+            rows.append([", ".join(m[0] + m[1] for m in matches), ""])
+        else:
+            rows.append(["Standard", ""])
+    return rows
+
+
+# DR1 (UI/UX plan 2): the standards behind the drift fit, listed under the plot.
+# Neutral by design: the table and caption describe the standards and the
+# largest neighbouring step; they recommend no model.
+DRIFT_STANDARDS_TITLE = "Standards behind the fit"
+DRIFT_STANDARD_EXCLUDED = "Excluded by threshold"
+DRIFT_STANDARD_STEP_COLUMN = "Δ to previous standard (‰)"
+#: The step column; the largest-step caption uses it too, so both show the same digits.
+_DRIFT_STANDARD_STEP = DataColumn(
+    DRIFT_STANDARD_STEP_COLUMN, DRIFT_STANDARD_STEP_COLUMN, kind="difference"
+)
+
+
+def _drift_standards_x_label(x_axis: str) -> str:
+    return "Run (fit axis)" if x_axis == "run_number" else _get_x_axis_label(x_axis)
+
+
+def _drift_standards_table(
+    fit_info: Optional[Dict],
+    y_all_absolute,
+    standard_points,
+    *,
+    x_axis: str,
+    ratio_name: str,
+) -> tuple[List[Dict[str, object]], Optional[str]]:
+    """Rows of the standards table and the largest-step caption.
+
+    One row per standard in the fit input (``fit_info`` ``x_all`` / ``outlier_mask``,
+    values from the absolute ``y_all``), sorted by x as on the plot.
+    ``standard_points`` holds ``(x, run_number, name)`` for every standard on
+    the plot; a row names the standard plotted at its x. Δ is the relative
+    difference to the previous row in ‰; the caption names the largest |Δ|.
+    Returns ``([], None)`` when there is no fit.
+    """
+    if not isinstance(fit_info, dict):
+        return [], None
+    x_all = fit_info.get("x_all")
+    if x_all is None or y_all_absolute is None:
+        return [], None
+    x_values = [float(x) for x in x_all]
+    y_values = [float(y) for y in y_all_absolute]
+    if not x_values or len(y_values) != len(x_values):
+        return [], None
+    mask = fit_info.get("outlier_mask")
+    in_fit = (
+        [bool(m) for m in mask]
+        if isinstance(mask, (list, tuple, np.ndarray)) and len(mask) == len(x_values)
+        else [True] * len(x_values)
+    )
+
+    matches = _standard_indices_at(x_values, [px for px, _run, _name in standard_points])
+    identities = []
+    for indices in matches:
+        if indices:
+            runs = [standard_points[i][1] for i in indices]
+            identities.append((
+                ", ".join(str(r) for r in runs),
+                ", ".join(str(standard_points[i][2]) for i in indices),
+            ))
+        else:
+            identities.append((None, "Standard"))
+
+    order = sorted(range(len(x_values)), key=lambda i: x_values[i])
+    x_label = _drift_standards_x_label(x_axis)
+    value_label = f"{format_isotope_label(ratio_name)} before correction"
+    rows: List[Dict[str, object]] = []
+    largest: Optional[tuple[float, str, str]] = None
+    previous: Optional[int] = None
+    for i in order:
+        step: Optional[float] = None
+        if previous is not None and y_values[previous] != 0.0:
+            step = (y_values[i] / y_values[previous] - 1.0) * 1000.0
+            if np.isfinite(step) and (largest is None or abs(step) > abs(largest[0])):
+                largest = (step, identities[previous][0] or MISSING, identities[i][0] or MISSING)
+        rows.append({
+            "Sample": identities[i][1],
+            "Run": identities[i][0],
+            x_label: x_values[i],
+            value_label: y_values[i],
+            DRIFT_STANDARD_STEP_COLUMN: step if step is not None and np.isfinite(step) else None,
+            "In fit": in_fit[i],
+            "Flag": None if in_fit[i] else DRIFT_STANDARD_EXCLUDED,
+        })
+        previous = i
+
+    caption = None
+    if largest is not None:
+        caption = (
+            "Largest step between neighbouring standards: "
+            f"runs {largest[1]} → {largest[2]}, "
+            f"{cell_text(_DRIFT_STANDARD_STEP, {DRIFT_STANDARD_STEP_COLUMN: largest[0]})} ‰"
+        )
+    return rows, caption
+
+
+def _render_drift_standards_table(
+    fit_info: Optional[Dict],
+    y_all_absolute,
+    standard_points,
+    *,
+    x_axis: str,
+    ratio_name: str,
+) -> None:
+    rows, caption = _drift_standards_table(
+        fit_info,
+        y_all_absolute,
+        standard_points,
+        x_axis=x_axis,
+        ratio_name=ratio_name,
+    )
+    if not rows:
+        return
+    st.markdown(f"**{DRIFT_STANDARDS_TITLE}**")
+    if caption:
+        st.caption(caption)
+    x_label = _drift_standards_x_label(x_axis)
+    value_label = f"{format_isotope_label(ratio_name)} before correction"
+    render_table(
+        [
+            DataColumn("Sample", "Sample", kind="sample"),
+            DataColumn("Run", "Run", kind="run"),
+            DataColumn(
+                x_label, x_label, kind="working" if x_axis == "time_minutes" else "count", raw_csv=True
+            ),
+            DataColumn(value_label, value_label, kind="ratio"),
+            _DRIFT_STANDARD_STEP,
+            DataColumn("In fit", "In fit", kind="yes_no"),
+            DataColumn("Flag", "Flag", kind="text"),
+        ],
+        rows,
+        key="drift_standards_table",
+        csv_name=f"drift_standards_{ratio_name.replace('/', '_')}.csv",
+    )
 
 
 def _get_x_axis_label(x_axis: str) -> str:

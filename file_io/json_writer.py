@@ -33,6 +33,19 @@ from domain.provenance import normalize_provenance
 #: fixed word, never a filename or a path.
 _MC_EXPORT_FORMAT = "json"
 
+#: Records the export leaves out (necessity review N5-1). The in-memory result
+#: keeps them: the processing identity serves the reconstruction package, and
+#: the Neptune Data Extractor's record arrives with every input observation.
+_OMITTED_QUALITY_METRICS = frozenset({"processing_scientific_identity"})
+_OMITTED_SAMPLE_METADATA = frozenset({"upstream_provenance_json"})
+
+#: Per-cycle entries of the SSB and delta payloads, written with cycle data only.
+_SSB_CYCLE_KEYS = frozenset({"ssb_corrected_cycles", "ssb_mask", "ssb_outlier_mask"})
+_DELTA_CYCLE_KEYS = frozenset({"delta_per_cycle", "delta_mask"})
+#: Entries of a standard-repeatability record written with cycle data only: the
+#: n x n map from standard means to residuals (owner decision 2c, 2026-12-14).
+_REPROD_CYCLE_KEYS = frozenset({"residual_linear_map"})
+
 
 def export_to_json(
     result: ProcessingResult,
@@ -44,8 +57,14 @@ def export_to_json(
     indent: int = 2,
     provenance: Optional[Dict[str, Any]] = None,
     uncertainty_config: Optional[object] = None,
+    run_information: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Export a ProcessingResult to a JSON string."""
+    """Export a ProcessingResult to a JSON string.
+
+    The Export tab passes ``run_information`` (``file_io.run_information``)
+    and no ``provenance``; the full provenance record stays available to
+    library callers.
+    """
     data = _serialize_result(
         result,
         include_raw=include_raw,
@@ -54,6 +73,7 @@ def export_to_json(
         include_uncertainty=include_uncertainty,
         provenance=provenance,
         uncertainty_config=uncertainty_config,
+        run_information=run_information,
     )
     # item 58: wrap allow_nan=False so non-serialisable values produce a
     # diagnosable message instead of a bare ValueError.
@@ -78,6 +98,7 @@ def result_to_dict(
     include_uncertainty: bool = True,
     provenance: Optional[Dict[str, Any]] = None,
     uncertainty_config: Optional[object] = None,
+    run_information: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Convert a ProcessingResult to a JSON-serializable dictionary."""
     return _serialize_result(
@@ -88,6 +109,7 @@ def result_to_dict(
         include_uncertainty=include_uncertainty,
         provenance=provenance,
         uncertainty_config=uncertainty_config,
+        run_information=run_information,
     )
 
 
@@ -99,6 +121,7 @@ def _serialize_result(
     include_uncertainty: bool,
     provenance: Optional[Dict[str, Any]] = None,
     uncertainty_config: Optional[object] = None,
+    run_information: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build the JSON-serializable dictionary from ProcessingResult."""
     out: Dict[str, Any] = {
@@ -115,7 +138,10 @@ def _serialize_result(
         "element": result.element_symbol,
         "sample_counts": result.count_by_type,
         "warnings": result.warnings,
-        "quality_metrics": _sanitize_dict(result.quality_metrics),
+        "quality_metrics": _sanitize_dict({
+            key: value for key, value in (result.quality_metrics or {}).items()
+            if key not in _OMITTED_QUALITY_METRICS
+        }),
         "samples": [
             _serialize_sample(
                 s,
@@ -128,6 +154,12 @@ def _serialize_result(
             for s in result.samples
         ],
     }
+    if include_uncertainty:
+        records = _move_reprod_results(out["samples"], include_cycle_data=include_cycle_data)
+        if records:
+            out["reprod_results"] = records
+    if run_information is not None:
+        out["run_information"] = _sanitize_value(run_information)
     if provenance is not None:
         normalized_provenance = normalize_provenance(provenance)
         out["provenance"] = _sanitize_value(normalized_provenance)
@@ -155,7 +187,13 @@ def _serialize_result(
             "version": MC_RESULT_SCHEMA_VERSION,
         }
         log_mc_results_exported(result.samples, export_format=_MC_EXPORT_FORMAT)
-    return out
+    # Session-level blocks first, then the per-observation records, so a reader
+    # meets the run information and scope before the long sample list.
+    leading = ("export_info", "run_information", "provenance", "uncertainty_scope",
+               "element", "sample_counts", "warnings", "quality_metrics", "reprod_results")
+    ordered = {key: out[key] for key in leading if key in out}
+    ordered.update((key, value) for key, value in out.items() if key not in ordered)
+    return ordered
 
 
 def _serialize_sample(
@@ -173,7 +211,10 @@ def _serialize_sample(
         "type": sample.sample_type,
         "run_number": _sanitize_value(sample.run_number),
         "n_cycles": sample.n_cycles,
-        "metadata": _sanitize_dict(sample.metadata),
+        "metadata": _sanitize_dict(_clean_header_metadata({
+            key: value for key, value in (sample.metadata or {}).items()
+            if key not in _OMITTED_SAMPLE_METADATA
+        })),
         "warnings": list(sample.warnings),
     }
     sr_chain = _serialize_sr_correction_chain(
@@ -281,12 +322,23 @@ def _serialize_sample(
 
             data["correction_records"] = correction_records_payload(sample)
 
-    # SSB results
+    # SSB and delta results. Their per-cycle series and masks are cycle data,
+    # written only when include_cycle_data asks for it, as export_info.options
+    # declares; the bracketing statistics, standards and factors always are.
+    def _results_payload(results: Dict[str, Any], cycle_keys: frozenset) -> Dict[str, Any]:
+        if include_cycle_data:
+            return _sanitize_dict(results)
+        return _sanitize_dict({
+            ratio: ({key: value for key, value in payload.items() if key not in cycle_keys}
+                    if isinstance(payload, dict) else payload)
+            for ratio, payload in results.items()
+        })
+
     if include_corrected and sample.ssb_results:
-        data["ssb_results"] = _sanitize_dict(sample.ssb_results)
+        data["ssb_results"] = _results_payload(sample.ssb_results, _SSB_CYCLE_KEYS)
 
     if include_corrected and sample.delta_results:
-        data["delta_results"] = _sanitize_dict(sample.delta_results)
+        data["delta_results"] = _results_payload(sample.delta_results, _DELTA_CYCLE_KEYS)
 
     if include_uncertainty and sample.uncertainty:
         data["uncertainty"] = {
@@ -362,6 +414,68 @@ def _serialize_sample(
                     data[output_key] = payload
 
     return data
+
+
+def _move_reprod_results(samples: List[Dict[str, Any]], *, include_cycle_data: bool) -> List[Dict[str, Any]]:
+    """Write each standard-repeatability record once; budgets name it by id.
+
+    The record describes the session's bracketing standards, so every budget of
+    a ratio usually carries the same one; repeated per budget it made up about
+    40 % of a JSON export (owner decision 2b, 2026-12-14). Identical records of
+    one ratio share an entry, ids follow first appearance, and each budget's
+    ``reprod_result`` becomes ``reprod_result_id`` in the same place (null when
+    the budget had none). ``residual_linear_map`` is cycle-level detail (2c).
+    """
+    records: List[Dict[str, Any]] = []
+    ids: Dict[str, str] = {}
+    for sample in samples:
+        budgets = sample.get("uncertainty") or {}
+        for ratio, budget in list(budgets.items()):
+            if not isinstance(budget, dict) or "reprod_result" not in budget:
+                continue
+            record = budget["reprod_result"]
+            record_id = None
+            if isinstance(record, dict):
+                if not include_cycle_data:
+                    record = {k: v for k, v in record.items() if k not in _REPROD_CYCLE_KEYS}
+                key = json.dumps([ratio, record], sort_keys=True)
+                if key not in ids:
+                    ids[key] = f"R{len(ids) + 1}"
+                    records.append({"id": ids[key], "ratio": ratio, **record})
+                record_id = ids[key]
+            budgets[ratio] = {
+                ("reprod_result_id" if k == "reprod_result" else k): (record_id if k == "reprod_result" else v)
+                for k, v in budget.items()
+            }
+    return records
+
+
+def _clean_header_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """Instrument header fields without their repeated labels (owner decision 9, 2026-12-14).
+
+    The input file stores some header fields with their label in the value,
+    such as "Date": "Date: 16.02.2024" or "Time": "Analysis time: 12:42:19".
+    The label is removed when it names the field's own key; a field left empty
+    ("Blank 1": "Blank 1:") is dropped, as is a field repeating an earlier key
+    with the same value apart from letter case ("Run Number" after "Run number").
+    Only text values change; the loaded samples are untouched.
+    """
+    cleaned: Dict[str, Any] = {}
+    first: Dict[str, Any] = {}
+    for key, value in metadata.items():
+        if isinstance(value, str):
+            label, colon, rest = value.partition(":")
+            folded_label, folded_key = label.strip().casefold(), str(key).strip().casefold()
+            if colon and folded_key and (folded_label == folded_key or folded_label.endswith(" " + folded_key)):
+                value = rest.strip()
+                if not value:
+                    continue
+        folded = str(key).strip().casefold()
+        if folded in first and str(first[folded]) == str(value):
+            continue
+        first.setdefault(folded, value)
+        cleaned[key] = value
+    return cleaned
 
 
 def _serialize_sr_correction_chain(
@@ -482,6 +596,10 @@ def _compat_budget_view(budget: UncertaintyBudget) -> Dict[str, Any]:
             return None
         return float(contributor.value_rel_permil) * 1000.0
 
+    def _inactive(name: str) -> bool:
+        contributor = next((c for c in contributors if c.name == name), None)
+        return contributor is not None and not contributor.is_active
+
     u_precision = _contrib_value("u_prec")
     u_blank = _contrib_value("u_blank")
     u_type_a = budget.type_ab_abs("A")
@@ -553,10 +671,13 @@ def _compat_budget_view(budget: UncertaintyBudget) -> Dict[str, Any]:
     return {
         "ratio_value": ratio_value,
         "n_cycles": n_cycles,
-        "u_precision": safe_float(u_precision),
-        "u_precision_ppm": _ppm_or_contrib(u_precision, "u_prec"),
-        "u_blank": safe_float(u_blank),
-        "u_blank_ppm": _ppm_or_contrib(u_blank, "u_blank"),
+        # A contributor that is in the budget but switched off is null, never
+        # its unused magnitude (owner decision 3b, 2026-12-14): u_c does not
+        # include it, so a number here would read as part of the budget.
+        "u_precision": None if _inactive("u_prec") else safe_float(u_precision),
+        "u_precision_ppm": None if _inactive("u_prec") else _ppm_or_contrib(u_precision, "u_prec"),
+        "u_blank": None if _inactive("u_blank") else safe_float(u_blank),
+        "u_blank_ppm": None if _inactive("u_blank") else _ppm_or_contrib(u_blank, "u_blank"),
         "u_type_a": safe_float(u_type_a),
         "u_type_a_ppm": _ppm_or_type_ab_ppm(u_type_a, "A"),
         "u_type_b": safe_float(u_type_b),

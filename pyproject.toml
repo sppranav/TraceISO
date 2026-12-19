@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "TraceISO"
-version = "1.0.0"
+version = "1.1.0"
 description = "Multi-Collector ICP-MS Isotope Data Processing Toolkit"
 readme = "README.md"
 requires-python = ">=3.10"

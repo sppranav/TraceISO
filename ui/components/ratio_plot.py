@@ -13,14 +13,12 @@ from domain.filters.outlier import calculate_thresholds, get_filtered_values, ge
 from domain.models import Sample, CycleData
 from domain.layers import cycle_data_equal
 from domain.ratio_selection import get_delta_cycle_data, get_ssb_cycle_data
-from config.settings import DisplayConfig
 from ui.config_plotly import (
     PLOTLY_ANNOTATION_FONT_SIZE,
     PLOTLY_AXIS_TITLE_FONT_SIZE,
     PLOTLY_BASE_FONT_SIZE,
     PLOTLY_LEGEND_FONT_SIZE,
     PLOTLY_TITLE_FONT_SIZE,
-    WIDE_TIMESERIES_MAX_HEIGHT,
 )
 from ui.theme import get_theme
 from ui.state import get_state
@@ -30,6 +28,12 @@ from ui.components.plot_perf import (
     should_simplify_hover,
 )
 from ui.components.plot_helpers import add_legend_proxy
+from ui.components.cycle_hover import (  # noqa: F401 - names used by tests
+    CYCLE_HOVER_TRACE,
+    add_cycle_hover_trace,
+    cycle_exclusion_source as _cycle_exclusion_source,
+    recorded_exclusions,
+)
 from ui.utils import (
     blank_correction_active,
     decimals_for_uncertainty,
@@ -45,20 +49,6 @@ def _get_plot_config() -> dict:
 
 def _blank_correction_active(sample: Sample) -> bool:
     return blank_correction_active(sample, get_state())
-
-
-def _slice_valid(cd: CycleData, all_cycles: np.ndarray, cycle_range: tuple):
-    """Return valid cycles/values from CycleData in the selected range."""
-    if cycle_range:
-        start_idx, end_idx = cycle_range[0] - 1, cycle_range[1]
-        sel_cycles = all_cycles[start_idx:end_idx]
-        sel_values = cd.values[start_idx:end_idx]
-        sel_mask = cd.mask[start_idx:end_idx]
-    else:
-        sel_cycles = all_cycles
-        sel_values = cd.values
-        sel_mask = cd.mask
-    return sel_cycles[sel_mask], sel_values[sel_mask]
 
 
 def _slice_cycle_view(cd: CycleData, all_cycles: np.ndarray, cycle_range: tuple | None):
@@ -99,7 +89,7 @@ def _slice_runtime_cycle_view(
     all_cycles: np.ndarray,
     cycle_range: tuple | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return a cycle view with runtime re-filtering applied to the visible mask."""
+    """Return a cycle view with the visible mask restricted to the active window."""
     cycles, values, mask = _slice_cycle_view(cycle_data, all_cycles, cycle_range)
 
     _, filter_method, filter_threshold, _ = _get_active_filter_config()
@@ -177,11 +167,6 @@ def _normalise_layer_label(label: str) -> str:
         "drift corrected": "Drift-corrected",
     }
     return mapping.get(normalised, label)
-
-
-def _wide_timeseries_height(requested_height: int) -> int:
-    """Keep time-series plots in a wide manuscript-friendly aspect range."""
-    return min(requested_height, WIDE_TIMESERIES_MAX_HEIGHT)
 
 
 def _add_excluded_cycle_trace(
@@ -521,230 +506,6 @@ def _build_ssb_cycle_data(sample: Sample, ratio_name: str) -> Optional[CycleData
     return get_ssb_cycle_data(sample, ratio_name)
 
 
-def create_ratio_plot(
-    sample: Sample,
-    ratios: Optional[List[str]] = None,
-    display_config: Optional[DisplayConfig] = None,
-    height: int = 350,
-    certified_value: Optional[float] = None,
-) -> go.Figure:
-    """Create a ratio plot for a sample."""
-    theme = get_theme()
-    palette = theme.palette
-    outline_color = palette.figure_axis
-
-    plot_config = _get_plot_config()
-    marker_size = plot_config.get("marker_size", 9)
-    plot_height = _wide_timeseries_height(plot_config.get("height", height))
-    show_grid = plot_config.get("show_grid", True)
-    perf_options = get_plot_perf_options(plot_config)
-
-    if display_config is None:
-        display_config = DisplayConfig()
-
-    fig = go.Figure()
-
-    if ratios is None:
-        ratios = list(sample.ratios.keys()) if sample.ratios else []
-
-    if not ratios:
-        fig.add_annotation(
-            text="No ratio data available",
-            xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
-        )
-        theme.apply_to_figure(fig, profile="timeseries")
-        return fig
-
-    blank_layer_active = _blank_correction_active(sample)
-
-    for ratio_name in ratios:
-        raw_ratio = sample.ratios.get(ratio_name) if sample.ratios else None
-
-        # Raw ratios
-        if display_config.show_raw and ratio_name in sample.ratios:
-            cycle_data = sample.ratios[ratio_name]
-            cycles = np.arange(1, len(cycle_data.values) + 1)
-            valid_cycles = cycles[cycle_data.mask]
-            valid_values = cycle_data.values[cycle_data.mask]
-            has_corrected_trace = False
-            if display_config.show_corrected:
-                if sample.iif_corrected_ratios and ratio_name in sample.iif_corrected_ratios:
-                    has_corrected_trace = True
-                elif sample.ssb_results and ratio_name in sample.ssb_results:
-                    has_corrected_trace = True
-                elif blank_layer_active and sample.corrected_ratios and ratio_name in sample.corrected_ratios:
-                    has_corrected_trace = True
-            n_raw = len(valid_cycles)
-            raw_outline = resolve_marker_outline_width(
-                n_points=n_raw,
-                requested_width=1.0,
-                outline_mode=perf_options["outline_mode"],
-                outline_max_points=perf_options["outline_max_points"],
-            )
-            skip_raw_hover = (
-                has_corrected_trace
-                and should_simplify_hover(
-                    n_points=n_raw,
-                    dense_hover_simplify=perf_options["dense_hover_simplify"],
-                    dense_hover_max_points=perf_options["dense_hover_max_points"],
-                )
-            )
-
-            if len(valid_cycles) > 0:
-                raw_kwargs = dict(
-                    x=valid_cycles,
-                    y=valid_values,
-                    mode="markers",
-                    name=f"{format_name(ratio_name)} (Raw)",
-                    marker=dict(
-                        color=palette.layer_raw,
-                        size=marker_size,
-                        symbol="circle" if raw_outline == 0 else "circle-open",
-                        # Keep raw observations fully legible beside corrected
-                        # layers; the hollow symbol and outline carry identity.
-                        opacity=0.9,
-                        line=dict(width=raw_outline, color=outline_color),
-                    ),
-                    legendgroup=ratio_name,
-                )
-                if skip_raw_hover:
-                    raw_kwargs["hoverinfo"] = "skip"
-                else:
-                    raw_kwargs["hovertemplate"] = (
-                        f"<b>{format_name(ratio_name)} (Raw)</b><br>"
-                        "Cycle: %{x}<br>"
-                        "Value: %{y:.6f}<br>"
-                        "<extra></extra>"
-                    )
-                fig.add_trace(go.Scattergl(**raw_kwargs))
-
-            if display_config.show_filtered_raw:
-                _add_excluded_cycle_trace(
-                    fig,
-                    cycles,
-                    cycle_data.values,
-                    cycle_data.mask,
-                    name="Excluded cycles",
-                    color=palette.layer_excluded,
-                    outline_color=outline_color,
-                    legendgroup=ratio_name,
-                )
-
-        # Corrected ratios
-        if display_config.show_corrected:
-            corrected_data = None
-            correction_label = "Corrected"
-
-            if sample.iif_corrected_ratios and ratio_name in sample.iif_corrected_ratios:
-                corrected_data = sample.iif_corrected_ratios[ratio_name]
-                correction_label = "IIF-corrected"
-            elif sample.ssb_results and ratio_name in sample.ssb_results:
-                corrected_data = _build_ssb_cycle_data(sample, ratio_name)
-                correction_label = "SSB-corrected"
-            elif blank_layer_active and sample.corrected_ratios and ratio_name in sample.corrected_ratios:
-                corrected_data = sample.corrected_ratios[ratio_name]
-                if display_config.show_raw and cycle_data_equal(corrected_data, raw_ratio):
-                    corrected_data = None
-
-            if corrected_data is not None:
-                is_final_layer = correction_label in {"IIF-corrected", "SSB-corrected"}
-                corrected_color = palette.layer_final if is_final_layer else palette.layer_blank
-                corrected_symbol = "diamond" if is_final_layer else "circle"
-                cycles = np.arange(1, len(corrected_data.values) + 1)
-                valid_cycles = cycles[corrected_data.mask]
-                valid_values = corrected_data.values[corrected_data.mask]
-                corr_outline = resolve_marker_outline_width(
-                    n_points=len(valid_cycles),
-                    requested_width=1.2,
-                    outline_mode=perf_options["outline_mode"],
-                    outline_max_points=perf_options["outline_max_points"],
-                )
-
-                fig.add_trace(
-                    go.Scattergl(
-                        x=valid_cycles,
-                        y=valid_values,
-                        mode="markers+lines",
-                        name=f"{format_name(ratio_name)} ({correction_label})",
-                        marker=dict(
-                            color=corrected_color,
-                            size=marker_size + 2,
-                            symbol=corrected_symbol,
-                            line=dict(width=corr_outline, color=outline_color),
-                        ),
-                        line=dict(color=corrected_color, width=1.5),
-                        legendgroup=ratio_name,
-                        hovertemplate=(
-                            f"<b>{correction_label}</b><br>"
-                            "Cycle: %{x}<br>"
-                            "Value: %{y:.6f}<br>"
-                            "<extra></extra>"
-                        ),
-                    )
-                )
-
-                if display_config.show_filtered_corrected:
-                    _add_excluded_cycle_trace(
-                        fig,
-                        cycles,
-                        corrected_data.values,
-                        corrected_data.mask,
-                        name="Excluded cycles",
-                        color=palette.layer_excluded,
-                        outline_color=outline_color,
-                        legendgroup=ratio_name,
-                    )
-
-                # Mean lines (simplified for multi-ratio view)
-                if display_config.show_threshold_lines and len(valid_values) > 2:
-                    mean_val = np.nanmean(valid_values)
-                    fig.add_hline(
-                        y=mean_val,
-                        line_dash="dash",
-                        line_color=corrected_color,
-                        line_width=1.5,
-                        opacity=0.7,
-                    )
-
-    # CRM Line
-    if certified_value is not None:
-        fig.add_hline(
-            y=certified_value,
-            line_dash="longdash",
-            line_color=palette.figure_ink,
-            line_width=2,
-            annotation_text="Certified",
-            annotation_position="bottom right",
-        )
-
-    fig.update_layout(
-        title=dict(
-            text=f"<b>Ratios: {sample.name}</b>",
-            font=dict(size=PLOTLY_TITLE_FONT_SIZE),
-        ),
-        xaxis=dict(title="Measurement Cycle", showgrid=show_grid),
-        yaxis=dict(title="Ratio", tickformat=".6f", showgrid=show_grid),
-        height=plot_height,
-        margin=dict(l=80, r=20, t=40, b=40),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            traceorder="normal",
-            font=dict(size=PLOTLY_LEGEND_FONT_SIZE),
-        ),
-        hovermode="x unified",
-        uirevision="constant",  # Persist zoom state
-    )
-
-    theme.apply_to_figure(fig, profile="timeseries")
-    if not show_grid:
-        fig.update_yaxes(showgrid=False)
-    return fig
-
-
 def create_single_ratio_plot(
     sample: Sample,
     ratio_name: str,
@@ -775,6 +536,9 @@ def create_single_ratio_plot(
     On the Pb-standard calibration route the Tl-normalized and the final
     calibrated layers are separate traces with separate toggles. Hiding a
     trace changes only the figure; the final value is chosen in the domain.
+
+    ``staged_cycles`` are pending additions to the applied manual exclusions,
+    drawn as vertical cycle guides, independent of any layer's ratio value.
     """
     theme = get_theme()
     palette = theme.palette
@@ -874,6 +638,10 @@ def create_single_ratio_plot(
     if show_raw and cycle_data_equal(interference_data, raw_ratio):
         interference_data = None
 
+    # (label, cycles, values, mask) of every drawn layer, for the
+    # exact-cycle hover (UX-03).
+    hover_layers: list = []
+
     canonical_exclusion_layer = None
     canonical_exclusion_group = None
     if blank_corr_data is not None and show_corrected:
@@ -941,6 +709,7 @@ def create_single_ratio_plot(
             fig.add_trace(
                 go.Scatter(**raw_kwargs)
             )
+        hover_layers.append(("Raw", raw_cycles, raw_values, raw_mask))
 
         if show_outliers and canonical_exclusion_layer == "raw":
             _add_excluded_cycle_trace(
@@ -983,6 +752,7 @@ def create_single_ratio_plot(
                     line=dict(color=palette.layer_drift, width=1.0, dash="dot"),
                 )
             )
+            hover_layers.append(("Drift-corrected", drift_cycles, drift_values, drift_mask))
     if show_corrected and blank_corr_data is not None:
         corr_cycles, corr_values, corr_mask = _slice_runtime_cycle_view(
             sample.name,
@@ -1011,6 +781,7 @@ def create_single_ratio_plot(
                     line=dict(color=palette.layer_blank, width=1.0, dash="dot"),
                 )
             )
+            hover_layers.append((blank_label, corr_cycles, corr_values, corr_mask))
             if show_outliers and canonical_exclusion_layer == "blank_corrected":
                 _add_excluded_cycle_trace(
                     fig,
@@ -1059,6 +830,7 @@ def create_single_ratio_plot(
                     line=dict(color=palette.layer_interference, width=1.0, dash="dot"),
                 )
             )
+            hover_layers.append((interference_label, int_cycles, int_values, int_mask))
         if show_outliers and interference_data is hg_interference_data:
             _add_hg_invalid_cycle_markers(
                 fig, sample, ratio_name, cycle_range=cycle_range, color=palette.layer_excluded,
@@ -1107,6 +879,7 @@ def create_single_ratio_plot(
                     line=dict(color=iif_color, width=1.0, dash="dot"),
                 )
             )
+            hover_layers.append((iif_label, iif_cycles, iif_values, iif_mask))
     show_pb_standard_trace = show_pb_standard and pb_standard_data is not None
     if show_pb_standard_trace:
         pb_cycles, pb_values, pb_mask = _slice_runtime_cycle_view(
@@ -1126,6 +899,7 @@ def create_single_ratio_plot(
                     line=dict(color=palette.layer_final, width=1.2),
                 )
             )
+            hover_layers.append((pb_label, pb_cycles, pb_values, pb_mask))
     show_sr_standard_trace = show_sr_standard and sr_standard_data is not None
     if show_sr_standard_trace:
         sr_cycles, sr_values, sr_mask = _slice_runtime_cycle_view(
@@ -1139,6 +913,7 @@ def create_single_ratio_plot(
                             line=dict(width=1.2, color=outline_color)),
                 line=dict(color=palette.layer_final, width=1.2),
             ))
+            hover_layers.append((SR_STANDARD_LAYER_LABEL, sr_cycles, sr_values, sr_mask))
     _, active_filter_method, _, _ = _get_active_filter_config()
     if show_threshold and active_filter_method != "None":
         guide_shape_start = len(fig.layout.shapes)
@@ -1245,6 +1020,26 @@ def create_single_ratio_plot(
         if trace.hovertemplate:
             trace.hovertemplate = trace.hovertemplate.replace(".6f", f".{ratio_dec}f")
 
+    # UX-03: the per-cycle hover entry replaces each trace's own hover, so no
+    # layer can contribute a neighbouring cycle's value.
+    from domain.ratio_selection import get_processing_ratio_data
+
+    processing_data = get_processing_ratio_data(sample, ratio_name)
+    manual, hg_reasons = recorded_exclusions(sample, ratio_name)
+    add_cycle_hover_trace(
+        fig,
+        layers=hover_layers,
+        processing_view=(
+            _slice_runtime_cycle_view(sample.name, processing_data, all_cycles, cycle_range)
+            if processing_data is not None else None
+        ),
+        format_value=lambda value: f"{value:.{ratio_dec}f}",
+        manual=manual,
+        hg_reasons=hg_reasons,
+        filter_active=active_filter_method != "None",
+        deviation_layer="Raw",
+    )
+
     x_max = int(cycles[-1]) if len(cycles) > 0 else 1
 
     # I4: Shade inactive cycle regions outside the selected window
@@ -1257,35 +1052,40 @@ def create_single_ratio_plot(
         if c_end < total_cycles:
             fig.add_vrect(x0=c_end + 0.5, x1=total_cycles + 0.5, fillcolor=_shade, line_width=0, layer="below")
 
-    # I2: Staged-but-uncommitted exclusion overlay — hollow red X markers
-    if staged_cycles:
-        _view_start = cycle_range[0] - 1 if cycle_range else 0
-        _view_end = cycle_range[1] if cycle_range else len(cycle_data.values)
-        _stg_x: List[int] = []
-        _stg_y: List[float] = []
-        for _cyc in staged_cycles:
-            if _view_start < _cyc <= _view_end:
-                _idx = _cyc - 1
-                if 0 <= _idx < len(cycle_data.values):
-                    _stg_x.append(_cyc)
-                    _stg_y.append(float(cycle_data.values[_idx]))
-        if _stg_x:
-            fig.add_trace(
-                go.Scatter(
-                    x=_stg_x,
-                    y=_stg_y,
-                    mode="markers",
-                    marker=dict(
-                        # Hollow staged markers must not cover the underlying data layer.
-                        color="rgba(0,0,0,0)",
-                        size=marker_size + 5,
-                        symbol="x-open",
-                        line=dict(color=palette.layer_excluded, width=2.5),
-                    ),
-                    name="Staged for exclusion",
-                    hovertemplate="<b>Staged</b><br>Cycle: %{x}<br>Value: %{y:.6f}<extra></extra>",
-                )
+    # I2: Pending (unapplied) exclusions as vertical cycle guides. A guide marks
+    # the cycle on every displayed layer; a marker placed at one layer's value
+    # (previously always the raw ratio) could sit away from the point the user
+    # clicked on another layer.
+    _view_start = cycle_range[0] - 1 if cycle_range else 0
+    _view_end = cycle_range[1] if cycle_range else len(cycle_data.values)
+    _visible = [
+        int(c) for c in (staged_cycles or [])
+        if _view_start < int(c) <= _view_end and int(c) <= len(cycle_data.values)
+    ]
+    if _visible:
+        for _cyc in _visible:
+            fig.add_vline(
+                x=_cyc,
+                line_dash="dot",
+                line_color=palette.layer_excluded,
+                line_width=2,
+                layer="above",
             )
+        # Shapes have no legend entry; a legend-only trace names the guides.
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="lines",
+                line=dict(color=palette.layer_excluded, width=2, dash="dot"),
+                name=(
+                    f"Staged for exclusion (cycle {', '.join(str(c) for c in _visible)})"
+                    if len(_visible) <= 6
+                    else f"Staged for exclusion ({len(_visible)} cycles)"
+                ),
+                hoverinfo="skip",
+            )
+        )
 
     if certified_value is not None and show_certified:
         fig.add_hline(
@@ -1333,6 +1133,7 @@ def create_single_ratio_plot(
         margin=dict(l=120, r=20, t=135, b=85, autoexpand=False),
         showlegend=True,
         hovermode="x unified",
+        hoverlabel=dict(namelength=-1),
         uirevision=_effective_uirevision,
         font=dict(size=PLOTLY_BASE_FONT_SIZE),
         legend=dict(
@@ -1490,6 +1291,31 @@ def create_delta_cycle_plot(
             legendgroup="delta_guides",
         )
 
+    # UX-03: one hover entry per cycle, excluded cycles included. Excluded
+    # deltas are not drawn, so hovering one used to report the nearest
+    # accepted cycle without saying the hovered cycle was excluded.
+    # The reason comes from the processing ratio layer: an excluded cycle
+    # has no delta value, so the delta series alone cannot say why.
+    from domain.ratio_selection import get_processing_ratio_data
+
+    manual, hg_reasons = recorded_exclusions(sample, ratio_name)
+    _, active_filter_method, _, _ = _get_active_filter_config()
+    processing_data = get_processing_ratio_data(sample, ratio_name)
+    add_cycle_hover_trace(
+        fig,
+        # The label carries the unit: "δ7/6Li (‰)".
+        layers=[(format_delta_html(ratio_name, reference=""), cycles, delta_cd.values, delta_cd.mask)],
+        processing_view=(
+            (np.arange(1, len(processing_data.values) + 1), processing_data.values, processing_data.mask)
+            if processing_data is not None
+            else (cycles, delta_cd.values, delta_cd.mask)
+        ),
+        format_value=lambda value: f"{value:.{delta_dec}f}",
+        manual=manual,
+        hg_reasons=hg_reasons,
+        filter_active=active_filter_method != "None",
+    )
+
     fig.update_layout(
         xaxis=dict(
             title=dict(text="Measurement Cycle", font=dict(size=PLOTLY_AXIS_TITLE_FONT_SIZE)),
@@ -1517,6 +1343,7 @@ def create_delta_cycle_plot(
         margin=dict(l=115, r=20, t=70, b=40),
         showlegend=True,
         hovermode="x unified",
+        hoverlabel=dict(namelength=-1),
         uirevision=_effective_uirevision,
         font=dict(size=PLOTLY_BASE_FONT_SIZE),
         legend=dict(

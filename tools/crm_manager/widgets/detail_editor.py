@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +43,7 @@ from tools.crm_manager.models.crm_data import (
     ReferenceData,
     ReferenceMaterial,
     collect_derivation_inputs,
+    derivation_inputs_used,
     derive_ratio_from_certified,
     preview_certified_ratios,
 )
@@ -59,6 +61,163 @@ def _readonly_item(text: object = "") -> QTableWidgetItem:
 #: rendering of it (audit A062).
 _ROLE_NUMBER = Qt.UserRole + 1
 _ROLE_RENDERED = Qt.UserRole + 2
+
+# Reference-ratio wording (UI/UX small defects G1). Display only: nothing here
+# changes a stored value, and nothing is inferred from a record ID.
+RATIO_GROUP_TITLE = "Reference ratios"
+UNCERTAINTY_GUIDANCE = (
+    "Enter absolute uncertainty in ratio units. Blank means unassigned. "
+    "Zero means exact."
+)
+K_HEADER_TOOLTIP = "Coverage factor k as recorded"
+K_GUIDANCE = "For expanded uncertainty, u = U/k. Reference k and report k are separate."
+
+
+# CR1 (UI/UX plan 2): stored and derived ratios told apart (OD12 wording).
+DERIVED_GROUP_TITLE = "Stored and derived ratios · Read-only"
+DERIVED_HINT = (
+    "Derived rows are calculated for this preview. "
+    "Only stored rows belong to this record."
+)
+DERIVED_HEADERS = [
+    "Ratio", "Value", "Uncertainty", "k", "Semantics", "Origin", "Standard uncertainty u",
+]
+DERIVE_NEEDS_A_RATIO = "Add at least one reference ratio before deriving."
+
+
+# CR3 (UI/UX plan 2): the Derived and Atomic Masses sections open and close
+# with a disclosure button. A tick box beside a heading read as "include this
+# section", but it only ever showed or hid the controls. Display only.
+DERIVED_SECTION_NOUN = "stored and derived ratios"
+MASS_SECTION_NOUN = "atomic masses"
+DISCLOSURE_TOOLTIP = (
+    "Shows or hides this section on screen. "
+    "It does not include or exclude anything from the record."
+)
+
+
+def disclosure_text(noun: str, is_open: bool) -> str:
+    """Button text for a section: what selecting the button will do."""
+    return f"▾ Hide {noun}" if is_open else f"▸ Show {noun}"
+
+
+def _join_names(names) -> str:
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def derive_confirmation_text(target: str, inputs, value: float, uncertainty: float) -> str:
+    """What Derive will add, said before it adds the row."""
+    source = (
+        _join_names(inputs) if inputs else "the reference ratios in this record"
+    )
+    return (
+        f"Adds {target} to this record as a stored ratio, calculated from {source}."
+        f"\n\n{target} = {format_value(value)} \u00b1 "
+        f"{format_display_uncertainty(uncertainty)} (standard uncertainty, k = 1)."
+    )
+
+
+# CR4 (UI/UX plan 2): the metadata shows a readable value kind; the stored
+# key stays in the tooltip. Display only: the schema keys are unchanged.
+VALUE_KIND_LABELS = {
+    "certificate": "Certificate value",
+    "consensus": "Consensus value",
+    "representative_abundance": "Representative isotopic abundance",
+    "assigned_correction": "Assigned correction value",
+    "normalization_convention": "Normalization convention",
+    "laboratory_assigned": "Laboratory-assigned value",
+    "unspecified": "Unspecified",
+}
+
+
+def value_kind_label(value_kind: str | None) -> str:
+    """Readable value kind; an unknown key is shown as stored."""
+    key = "" if value_kind is None else str(value_kind)
+    return VALUE_KIND_LABELS.get(key, key)
+
+
+def value_kind_tooltip(value_kind: str | None) -> str:
+    key = "" if value_kind is None else str(value_kind)
+    return f"Stored value kind: {key}" if key else ""
+
+
+def readable_value_kind(value_kind: str | None) -> str:
+    """``representative_abundance`` -> ``Representative abundance``."""
+    text = str(value_kind or "unspecified").replace("_", " ").strip()
+    return text[:1].upper() + text[1:]
+
+
+def ratio_group_title(value_kind: str | None) -> str:
+    return f"{RATIO_GROUP_TITLE} · Value kind: {readable_value_kind(value_kind)}"
+
+
+def _size_ratio_columns(table: QTableWidget) -> None:
+    """Keep the Ratio column wide enough for its longest isotope pair.
+
+    A stretched Ratio column gets only what the other columns leave, which
+    at 960 x 640 cut Pb pairs to "20…" (UI/UX small defects G2). The Ratio
+    column now sizes to its contents and a table too narrow for all columns
+    scrolls sideways. The last column is sized by ``RatioTable`` (below).
+    """
+    header = table.horizontalHeader()
+    last = table.columnCount() - 1
+    for column in range(last):
+        header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+    header.setSectionResizeMode(last, QHeaderView.Interactive)
+    header.setStretchLastSection(False)
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+
+class RatioTable(QTableWidget):
+    """A table whose last column is max(its contents, the spare width).
+
+    A Stretch last column only fills what the other columns leave, so at
+    963 x 672 the derived table's "Standard uncertainty u" got 39 px of the
+    162 it needs (owner's manual checks 2.4 and 3.1, plan 2 follow-up). The
+    width is recomputed from Qt's own virtual hooks (resize, geometry
+    update, cell changes) rather than from signal connections, which could
+    run while the table is being destroyed.
+    """
+
+    _fitting = False
+
+    def last_column_needed_width(self) -> int:
+        last = self.columnCount() - 1
+        return max(self.horizontalHeader().sectionSizeHint(last), self.sizeHintForColumn(last))
+
+    def fit_last_column(self) -> None:
+        last = self.columnCount() - 1
+        if last < 0 or self._fitting:
+            return
+        if self.horizontalHeader().sectionResizeMode(last) != QHeaderView.Interactive:
+            return
+        others = sum(self.columnWidth(c) for c in range(last) if not self.isColumnHidden(c))
+        width = max(self.last_column_needed_width(), self.viewport().width() - others)
+        if self.columnWidth(last) != width:
+            self._fitting = True
+            try:
+                self.horizontalHeader().resizeSection(last, width)
+            finally:
+                self._fitting = False
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self.fit_last_column()
+
+    def updateGeometries(self) -> None:  # noqa: N802 - Qt override
+        super().updateGeometries()
+        self.fit_last_column()
+
+    def dataChanged(self, top_left, bottom_right, roles=()) -> None:  # noqa: N802 - Qt override
+        super().dataChanged(top_left, bottom_right, roles)
+        self.fit_last_column()
+
+    def rowsInserted(self, parent, start, end) -> None:  # noqa: N802 - Qt override
+        super().rowsInserted(parent, start, end)
+        self.fit_last_column()
 
 
 def _numeric_item(value, text: str) -> QTableWidgetItem:
@@ -88,6 +247,24 @@ def _cell_number(item, parsed):
         return float(stored)
     except (TypeError, ValueError):
         return parsed
+
+
+def normalization_group_title(element: str = "") -> str:
+    """Element-settings group title (UI/UX plan 2 CR2)."""
+    return f"Internal normalization \u00b7 {element}" if element else "Internal normalization"
+
+
+def correction_ratios_group_title(element: str = "") -> str:
+    """Element reference-data group title (UI/UX plan 2 CR2)."""
+    return f"Correction ratios \u00b7 {element}" if element else "Correction ratios"
+
+
+def remove_normalization_question(element: str) -> str:
+    """Asked at Apply before an existing normalization is cleared (CR2, OD10)."""
+    return (
+        f"Remove the internal normalization for {element}? "
+        f"Processing of {element} sessions uses it."
+    )
 
 
 class DetailEditor(QScrollArea):
@@ -149,18 +326,16 @@ class DetailEditor(QScrollArea):
         self._meta_group.setLayout(meta_form)
         self._layout.addWidget(self._meta_group)
 
-        # CRM ratios
-        self._ratio_group = QGroupBox("Certified Ratios")
+        # CRM ratios. Not every record is a certificate (value kind may be
+        # consensus, unspecified, ...), so the group is named neutrally and
+        # show_crm adds the record's value kind to the title.
+        self._ratio_group = QGroupBox(RATIO_GROUP_TITLE)
         ratio_vbox = QVBoxLayout()
-        self._tbl_ratios = QTableWidget(0, 4)
+        self._tbl_ratios = RatioTable(0, 4)
         self._tbl_ratios.setHorizontalHeaderLabels(
             ["Ratio", "Value", "Uncertainty", "k"],
         )
-        hh = self._tbl_ratios.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        _size_ratio_columns(self._tbl_ratios)
         self._tbl_ratios.setMinimumHeight(160)
         self._tbl_ratios.verticalHeader().setVisible(False)
         ratio_vbox.addWidget(self._tbl_ratios)
@@ -180,12 +355,14 @@ class DetailEditor(QScrollArea):
         self._ratio_group.setLayout(ratio_vbox)
         self._layout.addWidget(self._ratio_group)
 
-        self._derived_group = QGroupBox("Derived Ratios Preview")
-        derived_vbox = QVBoxLayout()
-        self._derived_hint = QLabel(
-            "Read-only preview from TraceISO CRM derivation logic. Rows marked "
-            "'derived' are not stored directly in this CRM entry."
-        )
+        self._derived_group = QGroupBox(DERIVED_GROUP_TITLE)
+        # CR3: the section's widgets sit in one content widget that the
+        # disclosure button shows and hides, so each widget keeps its own
+        # visibility (the preview status stays hidden while it is empty).
+        self._derived_content = QWidget()
+        derived_vbox = QVBoxLayout(self._derived_content)
+        derived_vbox.setContentsMargins(0, 0, 0, 0)
+        self._derived_hint = QLabel(DERIVED_HINT)
         self._derived_hint.setWordWrap(True)
         derived_vbox.addWidget(self._derived_hint)
         # Inline, non-modal, and persistent while it applies. The refresh runs
@@ -195,23 +372,22 @@ class DetailEditor(QScrollArea):
         self._derived_status.setWordWrap(True)
         self._derived_status.setVisible(False)
         derived_vbox.addWidget(self._derived_status)
-        self._tbl_derived = QTableWidget(0, 7)
-        self._tbl_derived.setHorizontalHeaderLabels(
-            ["Ratio", "Value", "Uncertainty", "k", "Semantics", "Type", "Standard u"],
-        )
-        dh = self._tbl_derived.horizontalHeader()
-        dh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 6):
-            dh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self._tbl_derived = RatioTable(0, 7)
+        self._tbl_derived.setHorizontalHeaderLabels(DERIVED_HEADERS)
+        _size_ratio_columns(self._tbl_derived)
         self._tbl_derived.setMinimumHeight(130)
         self._tbl_derived.verticalHeader().setVisible(False)
         derived_vbox.addWidget(self._tbl_derived)
-        self._derived_group.setLayout(derived_vbox)
+        self._derived_toggle = self._make_disclosure(
+            self._derived_group, self._derived_content, DERIVED_SECTION_NOUN,
+        )
         self._layout.addWidget(self._derived_group)
 
         # CRM masses
         self._mass_group = QGroupBox("Atomic Masses")
-        mass_vbox = QVBoxLayout()
+        self._mass_content = QWidget()
+        mass_vbox = QVBoxLayout(self._mass_content)
+        mass_vbox.setContentsMargins(0, 0, 0, 0)
         self._tbl_masses = QTableWidget(0, 2)
         self._tbl_masses.setHorizontalHeaderLabels(["Isotope", "Mass (u)"])
         mh = self._tbl_masses.horizontalHeader()
@@ -230,11 +406,13 @@ class DetailEditor(QScrollArea):
         mass_btns.addWidget(self._btn_del_mass)
         mass_btns.addStretch()
         mass_vbox.addLayout(mass_btns)
-        self._mass_group.setLayout(mass_vbox)
+        self._mass_toggle = self._make_disclosure(
+            self._mass_group, self._mass_content, MASS_SECTION_NOUN,
+        )
         self._layout.addWidget(self._mass_group)
 
         # Element-level internal normalization
-        self._norm_group = QGroupBox("Internal Normalization (Element Level)")
+        self._norm_group = QGroupBox(normalization_group_title())
         norm_form = QFormLayout()
         norm_form.setLabelAlignment(Qt.AlignRight)
         self._edit_norm_ratio = QLineEdit()
@@ -252,7 +430,7 @@ class DetailEditor(QScrollArea):
         self._layout.addWidget(self._norm_group)
 
         # Element-level reference data
-        self._refdata_group = QGroupBox("Reference Data (Element Level)")
+        self._refdata_group = QGroupBox(correction_ratios_group_title())
         refdata_vbox = QVBoxLayout()
 
         self._refdata_masses_label = QLabel("Element masses")
@@ -287,9 +465,8 @@ class DetailEditor(QScrollArea):
         # hint. Blank means unassigned; 0 means exact. The two must stay
         # visibly different.
         self._refdata_ratios_hint = QLabel(
-            "Leave Uncertainty and k blank when no uncertainty is assigned. "
-            "Do not enter 0: 0 states the value is exact, which is a different "
-            "claim from unknown."
+            "If uncertainty is unknown, leave uncertainty and k blank. "
+            "Use 0 only for an exact value."
         )
         self._refdata_ratios_hint.setWordWrap(True)
         refdata_vbox.addWidget(self._refdata_ratios_hint)
@@ -344,19 +521,53 @@ class DetailEditor(QScrollArea):
         self._btn_save.clicked.connect(self._save)
         self._btn_discard.clicked.connect(self._discard)
 
-        for group in (self._derived_group, self._mass_group):
-            group.setCheckable(True)
-            group.setChecked(True)
-            group.toggled.connect(lambda checked, g=group: [
-                child.setVisible(checked) for child in g.findChildren(QWidget, options=Qt.FindDirectChildrenOnly)
-            ])
-        guidance = "Absolute uncertainty in ratio units. Certificate k is separate from report k. Blank means unassigned; zero means exact. For expanded uncertainty, standard u = U / k."
-        self._tbl_ratios.horizontalHeaderItem(2).setToolTip(guidance)
-        self._tbl_ratios.horizontalHeaderItem(3).setToolTip(guidance)
-        hint = QLabel(guidance)
+        self._tbl_ratios.horizontalHeaderItem(2).setToolTip(UNCERTAINTY_GUIDANCE)
+        self._tbl_ratios.horizontalHeaderItem(3).setToolTip(
+            f"{K_HEADER_TOOLTIP}. {K_GUIDANCE}"
+        )
+        hint = QLabel(f"{UNCERTAINTY_GUIDANCE}\n{K_GUIDANCE}")
         hint.setWordWrap(True)
         ratio_vbox.insertWidget(0, hint)
         self._set_mode("none")
+
+    # CR3 disclosure sections
+
+    @staticmethod
+    def _make_disclosure(group: QGroupBox, content: QWidget, noun: str) -> QToolButton:
+        """Lay out ``group`` as a disclosure button above ``content``.
+
+        The open state lives on the content widget, so it is kept while the
+        user moves between records in this session; it starts open, as the
+        checked group boxes did.
+        """
+        button = QToolButton()
+        button.setAutoRaise(True)
+        button.setToolTip(DISCLOSURE_TOOLTIP)
+        button.setProperty("section_noun", noun)
+
+        def apply(is_open: bool) -> None:
+            content.setVisible(is_open)
+            button.setText(disclosure_text(noun, is_open))
+            button.setAccessibleName(disclosure_text(noun, is_open))
+
+        button.clicked.connect(lambda: apply(content.isHidden()))
+        apply(True)
+
+        outer = QVBoxLayout()
+        outer.addWidget(button, 0, Qt.AlignLeft)
+        outer.addWidget(content)
+        group.setLayout(outer)
+        return button
+
+    def section_is_open(self, section: str) -> bool:
+        """``section`` is ``"derived"`` or ``"masses"``."""
+        content = {"derived": self._derived_content, "masses": self._mass_content}[section]
+        return not content.isHidden()
+
+    def set_section_open(self, section: str, is_open: bool) -> None:
+        """Open or close a section as the disclosure button would."""
+        if self.section_is_open(section) != is_open:
+            {"derived": self._derived_toggle, "masses": self._mass_toggle}[section].click()
 
     # Public API
 
@@ -392,8 +603,31 @@ class DetailEditor(QScrollArea):
     def set_library(self, library: CRMLibrary) -> None:
         self._library = library
 
-    def show_crm(self, element: str, crm_name: str) -> None:
-        """Populate editor with CRM data."""
+    def _record_key(self) -> tuple[str, str, str]:
+        return (self._mode, self._current_element, self._current_crm)
+
+    def _scroll_to_top_if_new(self, previous: tuple[str, str, str]) -> None:
+        # A new record opened at the previous record's scroll offset, so its
+        # name and metadata could be out of view (G3). Re-showing the same
+        # record, as after Apply to Library, keeps the user's place.
+        if self._record_key() != previous:
+            self.verticalScrollBar().setValue(0)
+
+    def select_ratio_row(self, ratio: str) -> bool:
+        """Make *ratio* the current row of the reference-ratio table and reveal it."""
+        for row in range(self._tbl_ratios.rowCount()):
+            cell = self._tbl_ratios.item(row, 0)
+            if cell is not None and cell.text().strip() == ratio:
+                self._tbl_ratios.setCurrentCell(row, 0)
+                self._tbl_ratios.scrollToItem(cell)
+                # Lay the groups out first, so the table's position is current.
+                self._inner.layout().activate()
+                self.ensureWidgetVisible(self._tbl_ratios)
+                return True
+        return False
+
+    def show_crm(self, element: str, crm_name: str, ratio: str | None = None) -> None:
+        """Populate editor with CRM data; with *ratio*, select and reveal that row."""
         if self._library is None:
             return
         crm = self._library.get_crm(element, crm_name)
@@ -401,6 +635,7 @@ class DetailEditor(QScrollArea):
             self.clear_editor()
             return
 
+        previous = self._record_key()
         self._mode = "crm"
         self._current_element = element
         self._current_crm = crm_name
@@ -413,8 +648,10 @@ class DetailEditor(QScrollArea):
         self._edit_source.setText(crm.source)
         self._edit_description.setText(crm.description)
         self._lbl_record_id.setText(crm.record_id or crm.name)
-        self._lbl_value_kind.setText(crm.value_kind)
+        self._lbl_value_kind.setText(value_kind_label(crm.value_kind))
+        self._lbl_value_kind.setToolTip(value_kind_tooltip(crm.value_kind))
         self._lbl_display_label.setText(crm.display_label or crm.name)
+        self._ratio_group.setTitle(ratio_group_title(crm.value_kind))
 
         self._tbl_ratios.setRowCount(0)
         for rname, rdata in crm.ratios.items():
@@ -426,6 +663,9 @@ class DetailEditor(QScrollArea):
             self._insert_mass_row(isotope, mass)
 
         self._set_mode("crm")
+        self._scroll_to_top_if_new(previous)
+        if ratio:
+            self.select_ratio_row(ratio)
 
     def show_element(self, element: str) -> None:
         """Populate editor with element-level settings."""
@@ -436,6 +676,7 @@ class DetailEditor(QScrollArea):
             self.clear_editor()
             return
 
+        previous = self._record_key()
         self._mode = "element"
         self._current_element = element
         self._current_crm = ""
@@ -443,6 +684,8 @@ class DetailEditor(QScrollArea):
         self._lbl_name.setText(f"{element} - Element Settings")
         self._lbl_badge.setText(element)
         self._lbl_badge.setVisible(True)
+        self._norm_group.setTitle(normalization_group_title(element))
+        self._refdata_group.setTitle(correction_ratios_group_title(element))
 
         norm = elem.internal_normalization
         if norm is not None:
@@ -469,6 +712,7 @@ class DetailEditor(QScrollArea):
                 )
 
         self._set_mode("element")
+        self._scroll_to_top_if_new(previous)
 
     def clear_editor(self) -> None:
         """Reset to empty state."""
@@ -484,7 +728,9 @@ class DetailEditor(QScrollArea):
         self._edit_description.clear()
         self._lbl_record_id.clear()
         self._lbl_value_kind.clear()
+        self._lbl_value_kind.setToolTip("")
         self._lbl_display_label.clear()
+        self._ratio_group.setTitle(RATIO_GROUP_TITLE)
         self._tbl_ratios.setRowCount(0)
         self._tbl_masses.setRowCount(0)
         self._tbl_derived.setRowCount(0)
@@ -608,7 +854,7 @@ class DetailEditor(QScrollArea):
             self._refresh_derived_ratios()
 
     def _derive_ratio_row(self) -> None:
-        """Derive a ratio from currently available certified ratios."""
+        """Derive a ratio from the record's reference ratios, after saying what it adds."""
         current = self._collect_ratio_map_from_table()
         if current is None:
             return
@@ -616,7 +862,7 @@ class DetailEditor(QScrollArea):
             QMessageBox.information(
                 self,
                 "Derive Ratio",
-                "Add at least one certified ratio before deriving.",
+                DERIVE_NEEDS_A_RATIO,
             )
             return
 
@@ -633,7 +879,7 @@ class DetailEditor(QScrollArea):
                 QMessageBox.warning(
                     self,
                     "Derive Ratio",
-                    "No certified ratio in this record can be used to derive "
+                    "No reference ratio in this record can be used to derive "
                     f"another:\n\n{excluded}",
                 )
                 return
@@ -685,17 +931,26 @@ class DetailEditor(QScrollArea):
         value, unc = derived
         k_default = 1.0
 
+        if not self._confirm_derived_row(
+            target, derivation_inputs_used(target, current), value, unc
+        ):
+            return
+
         self._insert_ratio_row(target, value, unc, k_default)
         self._refresh_derived_ratios()
         row = self._tbl_ratios.rowCount() - 1
         self._tbl_ratios.setCurrentCell(row, 0)
-        QMessageBox.information(
+
+    def _confirm_derived_row(self, target: str, inputs, value: float, unc: float) -> bool:
+        """Say what Derive adds before adding it (CR1); default Yes."""
+        answer = QMessageBox.question(
             self,
             "Derive Ratio",
-            f"Derived {target} = {format_value(value)} +- "
-            f"{format_display_uncertainty(unc)} "
-            f"(standard uncertainty, k={k_default:.0f})",
+            derive_confirmation_text(target, inputs, value, unc),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
         )
+        return answer == QMessageBox.Yes
 
     def _collect_ratio_map_from_table(
         self, *, announce: bool = True,
@@ -1146,9 +1401,17 @@ class DetailEditor(QScrollArea):
         if reference_data is None:
             return
 
-        elem = self._library.add_element(self._current_element)
-
         if not ratio_name and not value_text:
+            # Clearing both fields removes the normalization; ask first when
+            # one is stored (CR2, OD10). No keeps the editor open as typed.
+            stored = self._library.get_element(self._current_element)
+            if (
+                stored is not None
+                and stored.internal_normalization is not None
+                and not self._confirm_remove_normalization()
+            ):
+                return
+            elem = self._library.add_element(self._current_element)
             elem.internal_normalization = None
             elem.reference_data = (
                 reference_data
@@ -1158,6 +1421,8 @@ class DetailEditor(QScrollArea):
             self.accept_draft()
             self.element_saved.emit(self._current_element)
             return
+
+        elem = self._library.add_element(self._current_element)
 
         if ratio_name.count("/") != 1:
             QMessageBox.warning(
@@ -1211,6 +1476,16 @@ class DetailEditor(QScrollArea):
         )
         self.accept_draft()
         self.element_saved.emit(self._current_element)
+
+    def _confirm_remove_normalization(self) -> bool:
+        answer = QMessageBox.question(
+            self,
+            "Remove internal normalization",
+            remove_normalization_question(self._current_element),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
 
     def _discard(self) -> None:
         if self._mode == "crm" and self._current_element and self._current_crm:

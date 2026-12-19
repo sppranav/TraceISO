@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, List
+from typing import Optional
 
 import numpy as np
 import plotly.graph_objects as go
@@ -12,15 +12,19 @@ from domain.corrections.blank import KR_ISOTOPES
 from domain.layers import cycle_data_equal
 from domain.filters.outlier import get_runtime_mask
 from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
-from config.settings import DisplayConfig
 from ui.config_plotly import (
     PLOTLY_ANNOTATION_FONT_SIZE,
     PLOTLY_TITLE_FONT_SIZE,
-    WIDE_TIMESERIES_MAX_HEIGHT,
 )
 from ui.theme import get_theme
-from ui.utils import blank_correction_active, format_name, get_plot_config, get_sample_state_key
+from ui.utils import (
+    blank_subtracted_from_channel,
+    format_name,
+    get_plot_config,
+    get_sample_state_key,
+)
 from ui.state import get_state
+from ui.components.cycle_hover import add_cycle_hover_trace, recorded_exclusions
 from ui.components.plot_perf import (
     get_plot_perf_options,
     resolve_marker_outline_width,
@@ -30,10 +34,6 @@ from ui.components.plot_perf import (
 
 def _get_plot_config() -> dict:
     return get_plot_config(get_state())
-
-
-def _blank_correction_active(sample: Sample) -> bool:
-    return blank_correction_active(sample, get_state())
 
 
 def _get_active_filter_config() -> tuple[str, float]:
@@ -66,11 +66,6 @@ def _slice_cycle_view(
             mask[start_idx:end_idx],
         )
     return all_cycles, values, mask
-
-
-def _wide_timeseries_height(requested_height: int) -> int:
-    """Keep paired cycle plots at a consistent wide aspect ratio."""
-    return min(requested_height, WIDE_TIMESERIES_MAX_HEIGHT)
 
 
 def _get_hg_interference_intensity(sample: Sample, isotope: str) -> Optional[CycleData]:
@@ -116,8 +111,13 @@ def _get_blank_corrected_intensity(
     sample: Sample,
     isotope: str,
 ) -> Optional[CycleData]:
-    """Return the blank-corrected intensity layer when available."""
-    if not _blank_correction_active(sample):
+    """Return the blank-corrected intensity layer when a blank was subtracted from it.
+
+    The run-level record is not enough: a channel without a usable blank mean
+    keeps its raw values (``blank_uncorrected_channels``) and is not offered as
+    a blank-corrected layer.
+    """
+    if not blank_subtracted_from_channel(sample, isotope):
         return None
 
     raw = sample.intensities.get(isotope) if sample.intensities else None
@@ -213,231 +213,6 @@ def _add_excluded_cycle_trace(
     )
 
 
-def create_intensity_plot(
-    sample: Sample,
-    isotopes: Optional[List[str]] = None,
-    display_config: Optional[DisplayConfig] = None,
-    height: int = 350,
-) -> go.Figure:
-    """Create an intensity plot for a sample."""
-    theme = get_theme()
-    palette = theme.palette
-    outline_color = palette.figure_axis
-
-    plot_config = _get_plot_config()
-    marker_size = plot_config.get("marker_size", 9)
-    plot_height = plot_config.get("height", height)
-    show_grid = plot_config.get("show_grid", True)
-    perf_options = get_plot_perf_options(plot_config)
-
-    if display_config is None:
-        display_config = DisplayConfig()
-
-    fig = go.Figure()
-
-    # Get isotopes to plot
-    if isotopes is None:
-        isotopes = list(sample.intensities.keys()) if sample.intensities else []
-
-    if not isotopes:
-        fig.add_annotation(
-            text="No intensity data available",
-            xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
-        )
-        theme.apply_to_figure(fig, profile="timeseries")
-        return fig
-
-    for isotope in isotopes:
-        blank_data = _get_blank_corrected_intensity(sample, isotope)
-        interference_data = (
-            _get_interference_corrected_intensity(sample, isotope)
-            if display_config.show_interference_corrected
-            else None
-        )
-
-        # Raw intensities
-        if display_config.show_raw and isotope in sample.intensities:
-            cycle_data = sample.intensities[isotope]
-            cycles = np.arange(1, len(cycle_data.values) + 1)
-            valid_cycles = cycles[cycle_data.mask]
-            valid_values = cycle_data.values[cycle_data.mask]
-            has_corrected_trace = (
-                (display_config.show_corrected and blank_data is not None)
-                or interference_data is not None
-            )
-            n_raw = len(valid_cycles)
-            raw_outline = resolve_marker_outline_width(
-                n_points=n_raw,
-                requested_width=1.0,
-                outline_mode=perf_options["outline_mode"],
-                outline_max_points=perf_options["outline_max_points"],
-            )
-            skip_raw_hover = (
-                has_corrected_trace
-                and should_simplify_hover(
-                    n_points=n_raw,
-                    dense_hover_simplify=perf_options["dense_hover_simplify"],
-                    dense_hover_max_points=perf_options["dense_hover_max_points"],
-                )
-            )
-
-            if len(valid_cycles) > 0:
-                raw_kwargs = dict(
-                    x=valid_cycles,
-                    y=valid_values,
-                    mode="markers",
-                    name=f"{format_name(isotope)} (Raw)",
-                    marker=dict(
-                        color=palette.layer_raw,
-                        size=marker_size,
-                        symbol="circle" if raw_outline == 0 else "circle-open",
-                        opacity=0.6 if display_config.show_corrected else 0.9,
-                        line=dict(width=raw_outline, color=outline_color),
-                    ),
-                    legendgroup=isotope,
-                    showlegend=True,
-                )
-                if skip_raw_hover:
-                    raw_kwargs["hoverinfo"] = "skip"
-                else:
-                    raw_kwargs["hovertemplate"] = (
-                        f"<b>{format_name(isotope)} (Raw)</b><br>"
-                        "Cycle: %{x}<br>"
-                        "V: %{y:.2e}<br>"
-                        "<extra></extra>"
-                    )
-
-                fig.add_trace(go.Scattergl(**raw_kwargs))
-
-            _add_excluded_cycle_trace(
-                fig,
-                cycles,
-                cycle_data.values,
-                cycle_data.mask,
-                name="Excluded cycles",
-                color=palette.layer_excluded,
-                outline_color=outline_color,
-            )
-
-        # Corrected intensities
-        if display_config.show_corrected and blank_data is not None:
-            cycle_data = blank_data
-            cycles = np.arange(1, len(cycle_data.values) + 1)
-
-            # Filtered data (only valid cycles)
-            valid_cycles = cycles[cycle_data.mask]
-            valid_values = cycle_data.values[cycle_data.mask]
-            corr_outline = resolve_marker_outline_width(
-                n_points=len(valid_cycles),
-                requested_width=1.2,
-                outline_mode=perf_options["outline_mode"],
-                outline_max_points=perf_options["outline_max_points"],
-            )
-
-            fig.add_trace(
-                go.Scattergl(
-                    x=valid_cycles,
-                    y=valid_values,
-                    mode="markers+lines",
-                    name=f"{format_name(isotope)} (Blank-corrected)",
-                    marker=dict(
-                        color=palette.layer_blank,
-                        size=marker_size + 2,
-                        symbol="circle",
-                        line=dict(width=corr_outline, color=outline_color),
-                    ),
-                    line=dict(color=palette.layer_blank, width=1.5),
-                    legendgroup=isotope,
-                    showlegend=True,
-                    hovertemplate=(
-                        f"<b>{format_name(isotope)} (Blank-corrected)</b><br>"
-                        "Cycle: %{x}<br>"
-                        "V: %{y:.2e}<br>"
-                        "<extra></extra>"
-                    ),
-                    )
-                )
-
-            _add_excluded_cycle_trace(
-                fig,
-                cycles,
-                cycle_data.values,
-                cycle_data.mask,
-                name="Excluded cycles",
-                color=palette.layer_excluded,
-                outline_color=outline_color,
-            )
-
-        if interference_data is not None:
-            cycle_data = interference_data
-            cycles = np.arange(1, len(cycle_data.values) + 1)
-            valid_cycles = cycles[cycle_data.mask]
-            valid_values = cycle_data.values[cycle_data.mask]
-            interf_outline = resolve_marker_outline_width(
-                n_points=len(valid_cycles),
-                requested_width=1.2,
-                outline_mode=perf_options["outline_mode"],
-                outline_max_points=perf_options["outline_max_points"],
-            )
-
-            fig.add_trace(
-                go.Scattergl(
-                    x=valid_cycles,
-                    y=valid_values,
-                    mode="markers+lines",
-                    name=f"{format_name(isotope)} (Interference-corrected)",
-                    marker=dict(
-                        color=palette.layer_interference,
-                        size=marker_size + 2,
-                        symbol="triangle-up",
-                        line=dict(width=interf_outline, color=outline_color),
-                    ),
-                    line=dict(color=palette.layer_interference, width=1.5, dash="dot"),
-                    legendgroup=isotope,
-                    showlegend=True,
-                    hovertemplate=(
-                        f"<b>{format_name(isotope)} (Interference-corrected)</b><br>"
-                        "Cycle: %{x}<br>"
-                        "V: %{y:.2e}<br>"
-                        "<extra></extra>"
-                    ),
-                )
-            )
-
-            _add_excluded_cycle_trace(
-                fig,
-                cycles,
-                cycle_data.values,
-                cycle_data.mask,
-                name="Excluded cycles",
-                color=palette.layer_excluded,
-                outline_color=outline_color,
-            )
-
-    fig.update_layout(
-        title=dict(text=f"<b>Intensities: {sample.name}</b>", font=dict(size=PLOTLY_TITLE_FONT_SIZE)),
-        xaxis=dict(title="Measurement Cycle", showgrid=show_grid),
-        yaxis=dict(title="Intensity (V)", showgrid=show_grid),
-        height=plot_height,
-        margin=dict(l=60, r=20, t=40, b=40),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            traceorder="normal",
-        ),
-        hovermode="x unified",
-        uirevision="constant",
-    )
-
-    theme.apply_to_figure(fig, profile="timeseries")
-    if not show_grid:
-        fig.update_yaxes(showgrid=False)
-    return fig
-
-
 def create_single_isotope_plot(
     sample: Sample,
     isotope: str,
@@ -497,6 +272,9 @@ def create_single_isotope_plot(
     primary_corrected = interference_data if interference_data is not None else blank_data
     show_only_single_trace = sample.is_blank and primary_corrected is not None
     render_raw_trace = show_raw and not show_only_single_trace
+    # (label, cycles, values, mask) of every drawn layer, for the
+    # exact-cycle hover (UX-03).
+    hover_layers: list = []
 
     if render_raw_trace:
         raw_valid_cycles = cycles[_raw_mask]
@@ -537,6 +315,7 @@ def create_single_isotope_plot(
                     "Cycle: %{x}<extra></extra>"
                 )
             fig.add_trace(go.Scatter(**raw_kwargs))
+        hover_layers.append(("Raw", cycles, values, _raw_mask))
 
         if show_outliers:
             _add_excluded_cycle_trace(
@@ -592,6 +371,7 @@ def create_single_isotope_plot(
                     ),
                 )
             )
+            hover_layers.append(("Blank-corrected", blank_cycles, blank_values, blank_mask))
 
             if show_outliers:
                 _add_excluded_cycle_trace(
@@ -655,6 +435,7 @@ def create_single_isotope_plot(
                     ),
                 )
             )
+            hover_layers.append((interf_label, interf_cycles, interf_values, interf_mask))
 
             if show_outliers:
                 _add_excluded_cycle_trace(
@@ -666,6 +447,20 @@ def create_single_isotope_plot(
                     color=palette.layer_excluded,
                     outline_color=outline_color,
                 )
+
+    # UX-03: one hover entry per cycle; the cycle is accepted when the raw
+    # channel and the selected ratio's processing mask both accept it.
+    manual, hg_reasons = recorded_exclusions(sample, selected_ratio)
+    filter_method, _ = _get_active_filter_config()
+    add_cycle_hover_trace(
+        fig,
+        layers=hover_layers,
+        processing_view=(cycles, values, _raw_mask),
+        format_value=lambda value: f"{value:.4e} V",
+        manual=manual,
+        hg_reasons=hg_reasons,
+        filter_active=filter_method != "None",
+    )
 
     x_max = int(cycles[-1]) if len(cycles) > 0 else 1
 
@@ -700,6 +495,7 @@ def create_single_isotope_plot(
             or (interference_data is not None)
         ),
         hovermode="x unified",
+        hoverlabel=dict(namelength=-1),
         uirevision=_effective_uirevision,
         legend=dict(
             orientation="h",

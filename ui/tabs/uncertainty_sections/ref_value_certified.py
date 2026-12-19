@@ -8,7 +8,6 @@ accepted literature reference ratio (e.g. GeoReM consensus value for NIST SRM
 
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
 from domain.uncertainty.scope import is_invalid_budget_scope, budget_scope_label, budget_scope_note
@@ -17,7 +16,7 @@ from config.constants import SR_GEOREM_REFERENCE_MATERIAL
 from config.settings import UncertaintyConfig
 from domain.elements.crm_utils import resolve_optional_certified_value
 from ui.formatting import format_uncertainty
-from ui.components.table_utils import style_status_column
+from ui.components.table_utils import contributor_row, render_status_table
 from ui.runtime_budget_cache import get_cached_runtime_budget
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
@@ -164,22 +163,12 @@ def _render_ref_value_certified_section(
     st.markdown("### Contribution Details")
 
     rows = [
-        {
-            "Contributor": ref_contributor.display_name,
-            "Status": "ACTIVE" if ref_contributor.is_active else "MISSING",
-            "u(x) absolute": format_uncertainty(ref_contributor.value_abs)
-            if ref_contributor.is_active
-            else "0",
-            "u(x) relative (‰)": format_uncertainty(ref_contributor.value_rel_permil, unit="‰")
-            if ref_contributor.is_active
-            else "0 ‰",
-            "Variance share (%)": round(ref_contributor.percentage_contribution, 1),
-            "DoF": "∞"
-            if ref_contributor.degrees_of_freedom == float("inf")
-            else f"{float(ref_contributor.degrees_of_freedom):.1f}",
-        }
+        contributor_row(
+            ref_contributor,
+            status="MISSING",
+        )
     ]
-    st.dataframe(style_status_column(pd.DataFrame(rows)), width="stretch", hide_index=True)
+    render_status_table(rows, key="ref_value_contribution_details")
 
     st.markdown("### Propagation")
     st.markdown(

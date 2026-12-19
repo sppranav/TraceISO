@@ -8,7 +8,7 @@ cycle controls, and correction summaries.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, MutableMapping, Optional
+from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import numpy as np
 import streamlit as st
@@ -17,7 +17,7 @@ import html
 
 from config.constants import DEFAULT_OUTLIER_THRESHOLD_SD
 from domain.filters.outlier import get_filtered_values, get_runtime_mask
-from domain.corrections.blank import KR_ISOTOPES
+from domain.corrections.blank import BLANK_CHANNEL_WEIGHTS_KEY, KR_ISOTOPES
 from domain.layers import cycle_data_equal
 from domain.models import Sample
 from domain.ratio_selection import (
@@ -28,18 +28,24 @@ from domain.ratio_selection import (
 from domain.runtime_delta import RuntimeDeltaResult, compute_runtime_delta
 from config.settings import DisplayConfig, is_russell_law_normalization_engine
 from ui.edit_actions import commit_manual_exclusions
-from ui.state import get_state
-from ui.navigation import SESSION_KEY_LAST_EDITED_SAMPLE_NAME
+from ui.state import get_review_ratio, get_state, preferred_ratio_index, remember_review_ratio
+from ui.navigation import clear_inspector_edit_handoff, consume_inspector_edit_handoff
 from ui.components.workspace_ui import (
     render_compact_metadata,
     render_panel_heading,
     render_statistics_table,
 )
+from ui.components import figure_download
+from ui.components.budget_scope import render_budget_scope_status
+from ui.components.data_table import DataColumn, MISSING, cell_text, spread_formatter
 from ui.components.intensity_plot import create_single_isotope_plot
 from ui.components.ratio_plot import create_single_ratio_plot, create_delta_cycle_plot
-from ui.config_plotly import get_plotly_config
+from ui.config_plotly import export_name_part, get_plotly_config
 from ui.runtime_budget_cache import get_cached_runtime_budget
+from ui.sample_filter import sample_type_code, sidebar_filtered_samples
 from ui.utils import (
+    blank_correction_active,
+    blank_subtracted_from_channel,
     clamp_cycle_range,
     _CYCLE_RANGES_STATE_KEY,
     format_isotope_label as format_ratio_label,
@@ -47,10 +53,10 @@ from ui.utils import (
     get_cycle_ranges as get_shared_cycle_ranges,
     render_runtime_budget_error,
     get_sample_state_key,
+    sample_cycle_count,
     current_pb_calibration_freshness,
 )
 from ui.formatting import (
-    format_value_with_uncertainty,
     format_uncertainty,
     get_k_footnote,
 )
@@ -63,6 +69,12 @@ _INSPECTOR_PLOT_LEGEND_FONT_SIZE = 26
 _INSPECTOR_PLOT_ANNOTATION_FONT_SIZE = 24
 _INSPECTOR_PLOT_EXPORT_WIDTH = 1200
 _INSPECTOR_PLOT_EXPORT_HEIGHT = 800
+#: Container key of the Inspector header row; ``ui/theme.py`` pins
+#: ``.st-key-inspector_sticky_header`` to the top of the page while it scrolls.
+INSPECTOR_STICKY_HEADER_KEY = "inspector_sticky_header"
+
+# Marks "not resolved by the caller" for the recorded processing settings.
+_UNRESOLVED = object()
 
 
 def _get_cycle_ranges() -> dict:
@@ -112,15 +124,13 @@ def _extract_runtime_valid_values(
 
 
 def _blank_correction_active(sample: Sample) -> bool:
-    """Return True when the current UI context says blank correction is active."""
-    try:
-        state = get_state()
-        processing_config = getattr(state, "processing_config", None)
-        if processing_config is not None:
-            return getattr(processing_config, "blank_mode", "before") != "none"
-    except Exception:
-        pass
-    return bool(sample.used_blanks) or bool(sample.blank_corrected_ratios)
+    """Return True when this run's blank-corrected layers hold a subtraction.
+
+    The run's own record decides (``sample.used_blanks``), not the configured
+    mode: a run with no eligible blank has a "blank-corrected" layer that is an
+    unchanged copy of its raw values.
+    """
+    return blank_correction_active(sample)
 
 
 def _select_visible_ratio_layer(
@@ -312,6 +322,14 @@ def _pb_calibration_caption(
     return text
 
 
+def _is_pb_ratio(ratio_name: str) -> bool:
+    """True when both isotopes of the ratio are lead isotopes."""
+    from domain.ratio_utils import element_symbol_from_isotope
+
+    parts = str(ratio_name or "").split("/")
+    return len(parts) == 2 and all(element_symbol_from_isotope(p) == "Pb" for p in parts)
+
+
 def _get_iif_like_plot_label(sample: Sample, ratio_name: str) -> str:
     """Label the downstream correction trace from the layer actually plotted."""
     from domain.pb_calibration_records import calibration_records
@@ -321,6 +339,10 @@ def _get_iif_like_plot_label(sample: Sample, ratio_name: str) -> str:
         return "Internally normalized"
     if ratio_name in calibration_records(sample) and ratio_name in (sample.iif_corrected_ratios or {}):
         # On the calibrated route this trace is the Tl-only intermediate.
+        return "Tl-normalized"
+    if ratio_name in (sample.iif_corrected_ratios or {}) and _is_pb_ratio(ratio_name):
+        # Pb–Tl external normalization without calibration: same layer, same
+        # name as the "Tl-normalized" visibility toggle.
         return "Tl-normalized"
     if sample.iif_corrected_ratios and ratio_name in sample.iif_corrected_ratios:
         return "IIF-corrected"
@@ -349,27 +371,31 @@ def _select_visible_intensity_layer(
         if isotope in KR_ISOTOPES and cycle_data_equal(blank_cd, raw_cd):
             blank_cd = None
 
+    # Layers are compared with the plot's helper (``cycle_data_equal``), which
+    # treats matching NaN cycles as equal: two identical copies of a channel
+    # with a missing cycle are not an interference correction.
     if sample.corrected_intensities:
         corrected_cd = sample.corrected_intensities.get(isotope)
         if corrected_cd is not None:
             if blank_cd is not None:
-                if (
-                    not np.array_equal(corrected_cd.values, blank_cd.values)
-                    or not np.array_equal(corrected_cd.mask, blank_cd.mask)
-                ):
+                if not cycle_data_equal(corrected_cd, blank_cd):
                     interference_cd = corrected_cd
             elif isotope in {"84Sr", "86Sr", "87Sr"}:
                 raw_cd = sample.intensities.get(isotope) if sample.intensities else None
-                if raw_cd is None or (
-                    not np.array_equal(corrected_cd.values, raw_cd.values)
-                    or not np.array_equal(corrected_cd.mask, raw_cd.mask)
-                ):
+                if raw_cd is None or not cycle_data_equal(corrected_cd, raw_cd):
                     interference_cd = corrected_cd
             elif blank_active and blank_cd is None:
                 blank_cd = corrected_cd
 
     if display_config.show_interference_corrected and interference_cd is not None:
         return interference_cd, "Interference-corrected"
+
+    # The snapshot above still serves to detect an interference correction,
+    # but a channel the blank step left raw (no usable blank mean, listed in
+    # ``blank_uncorrected_channels``) is not blank-corrected: the same
+    # per-channel record the intensity plot uses decides.
+    if not blank_subtracted_from_channel(sample, isotope):
+        blank_cd = None
 
     if display_config.show_corrected and blank_cd is not None:
         return blank_cd, "Blank-corrected"
@@ -399,27 +425,84 @@ def _count_exclusions_in_range(excluded_cycles: list[int], cycle_range: Optional
     return n_cycles, len(excluded_cycles)
 
 
+def _contributor_dof_tag(dof: float) -> str:
+    """A contributor's own degrees of freedom, "νᵢ = 28" (not ν_eff; D5, tracker 1.7)."""
+    if dof is None or not np.isfinite(dof):
+        return "\u03bd\u1d62 = \u221e"
+    return f"\u03bd\u1d62 = {int(dof)}"
+
+
+def _budget_total_rows(budget) -> list[tuple[str, str]]:
+    """Combined and expanded uncertainty rows of the Inspector budget (D5).
+
+    Each shows the budget's ``*_abs`` value and its relative value in ‰ of
+    the ratio. With the SSB engine in delta output mode the ``*_abs`` values
+    are u(δ) and U(δ) in ‰ (``shared_engine``), so they are labelled δ (‰),
+    not absolute. k appears once, on the expanded row. Values are read from
+    the budget; nothing is recomputed.
+    """
+    from ui.formatting import budget_reports_delta, format_uncertainty_unit_pair
+
+    is_delta = budget_reports_delta(budget)
+
+    def _pair(value_abs: float, value_rel: float) -> str:
+        return format_uncertainty_unit_pair(value_abs, value_rel, is_delta=is_delta)
+
+    rows = []
+    if budget.u_combined_abs > 0:
+        eff_dof = getattr(budget, "effective_dof", float("inf"))
+        dof_str = (
+            f" (\u03bd_eff = {eff_dof:.0f})"
+            if eff_dof is not None and np.isfinite(eff_dof) and eff_dof < 1000
+            else ""
+        )
+        rows.append((
+            f"**Combined u_c**{dof_str}",
+            _pair(budget.u_combined_abs, budget.u_combined_rel_permil),
+        ))
+    if budget.expanded_abs > 0:
+        rows.append((
+            f"**Expanded U** (k = {float(budget.coverage_factor_k):.2f})",
+            _pair(budget.expanded_abs, budget.expanded_rel_permil),
+        ))
+    return rows
+
+
 def _get_uncertainty_budget_ratios(
     sample: Sample,
     selected_ratio: Optional[str] = None,
 ) -> List[str]:
-    """Return the ratio list the Inspector uncertainty budget should show."""
-    if not sample.ratios:
-        return []
-    if selected_ratio and selected_ratio in sample.ratios:
+    """Return the ratio list the Inspector uncertainty budget should show.
+
+    Only the ratio selected for the screen: the budget never falls back to the
+    element's primary ratio, which could differ from the plotted ratio.
+    """
+    if selected_ratio and sample.ratios and selected_ratio in sample.ratios:
         return [selected_ratio]
-    try:
-        state = get_state()
-        primary = (
-            state.element_config.primary_ratio
-            if state.element_config and state.element_config.primary_ratio
-            else None
-        )
-    except Exception:
-        primary = None
-    if primary and primary in sample.ratios:
-        return [primary]
-    return [next(iter(sample.ratios.keys()))]
+    return []
+
+
+def _review_ratio_unavailable_note(
+    review_ratio: Optional[str],
+    shown_ratio: str,
+    run_ratios: List[str],
+    active_ratios,
+) -> Optional[str]:
+    """Say so when the review ratio cannot be shown for this run (UI/UX small defects A2).
+
+    Only for a review ratio that is active in the session but missing from this
+    run; a ratio switched off in Session Configuration is shown by no tab.
+    """
+    if (
+        not review_ratio
+        or review_ratio in run_ratios
+        or review_ratio not in set(active_ratios or ())
+    ):
+        return None
+    return (
+        f"{format_ratio_label(review_ratio)} is not available for this run; "
+        f"showing {format_ratio_label(shown_ratio)}."
+    )
 
 
 def render_inspector_tab() -> None:
@@ -430,13 +513,19 @@ def render_inspector_tab() -> None:
         st.info("Upload an HDF5 file to inspect samples.")
         return
 
-    # Auto-navigate to last edited sample (from Overview tab data editor)
-    last_edited = st.session_state.get(SESSION_KEY_LAST_EDITED_SAMPLE_NAME)
-    if last_edited:
-        # Try to select the last edited sample by name
-        if state.select_sample_by_name(last_edited):
-            # Clear the flag after successful navigation
-            st.session_state.pop(SESSION_KEY_LAST_EDITED_SAMPLE_NAME, None)
+    # Open the run changed by the last committed classification edit. The
+    # hand-off is consumed once, resolved by observation ID (names can repeat),
+    # and cleared by explicit navigation, so it cannot override a later choice.
+    handoff = consume_inspector_edit_handoff()
+    if handoff is not None:
+        previous_idx = state.selected_sample_idx
+        if (
+            state.select_sample_by_observation_id(handoff["observation_id"])
+            and state.selected_sample_idx != previous_idx
+        ):
+            # The sidebar picker rendered earlier in this run; rerun so it
+            # shows the run the Inspector is about to display.
+            st.rerun()
 
     # Get selected sample
     sample = state.selected_sample
@@ -452,7 +541,6 @@ def render_inspector_tab() -> None:
     _cur_key = get_sample_state_key(sample)
     if st.session_state.get(_nav_key) not in (None, _cur_key):
         st.session_state.pop(f"excluded_{_cur_key}", None)
-        st.session_state.pop(f"excluded_{sample.name}", None)
         _cv = f"chart_ver_{_cur_key}"
         st.session_state[_cv] = st.session_state.get(_cv, 0) + 1
     st.session_state[_nav_key] = _cur_key
@@ -461,7 +549,11 @@ def render_inspector_tab() -> None:
     # beside the active cycle-window and exclusion summary, then the staged
     # cycle and exclusion forms. The header and summary slots are filled once
     # those forms have resolved the current window and staged exclusions.
-    header_slot = st.container()
+    # The header (run name, counts, arrows) stays in view while the page
+    # scrolls (theme CSS on INSPECTOR_STICKY_HEADER_KEY); the arrows' scope
+    # row sits below it and scrolls, so the pinned bar stays one row high.
+    header_slot = st.container(key=INSPECTOR_STICKY_HEADER_KEY)
+    scope_slot = st.container()
     with st.container(key="inspector_selectors"):
         selector_col, summary_col = st.columns([1.2, 1], gap="medium")
     with summary_col:
@@ -488,7 +580,7 @@ def render_inspector_tab() -> None:
             default_iso_idx = isotopes.index(last_selected_isotope)
 
         selected_isotope = st.selectbox(
-            "Select Isotope",
+            "Isotope",
             options=isotopes,
             index=default_iso_idx if isotopes else None,
             format_func=format_ratio_label,
@@ -513,26 +605,54 @@ def render_inspector_tab() -> None:
 
         ratio_pref_key = f"inspector_last_ratio::{sample_key}"
         # Persist ratio selection per sample identity
-        last_selected_ratio = st.session_state.get(
-            ratio_pref_key,
-            st.session_state.get("inspector_last_ratio"),
+        last_selected_ratio = st.session_state.get(ratio_pref_key)
+        # Default order (UI/UX small defects A1, A2; owner decision OD1): the
+        # review ratio picked in Results, here or in Uncertainty, then this
+        # run's remembered ratio, then the element's primary ratio. There is
+        # no session-wide "last Inspector ratio" step: it outlived a new file
+        # and could reopen the reciprocal ratio (review P2-02).
+        review_ratio = get_review_ratio()
+        primary_ratio = (
+            state.element_config.primary_ratio if state.element_config else None
         )
-        default_idx = 0
-        if last_selected_ratio and last_selected_ratio in ratios:
-            default_idx = ratios.index(last_selected_ratio)
+        default_idx = (
+            preferred_ratio_index(
+                "inspector_ratio_select",
+                ratios,
+                [review_ratio, last_selected_ratio, primary_ratio],
+            )
+            if ratios else 0
+        )
 
         selected_ratio = st.selectbox(
-            "Select Ratio",
+            "Ratio",
             options=ratios,
             index=default_idx if ratios else None,
             format_func=format_ratio_label,
             key="inspector_ratio_select",
+            on_change=remember_review_ratio,
+            args=("inspector_ratio_select",),
         ) if ratios else None
 
         # Store selected ratio for this sample
         if selected_ratio:
             st.session_state[ratio_pref_key] = selected_ratio
-            st.session_state["inspector_last_ratio"] = selected_ratio
+            unavailable_note = _review_ratio_unavailable_note(
+                review_ratio, selected_ratio, ratios, selected_ratios
+            )
+            if unavailable_note:
+                st.info(unavailable_note)
+        elif sample_ratios:
+            # Nothing is substituted for a missing selection, so say why the
+            # screen shows no ratio.
+            st.info(
+                "No active ratio is recorded for this run; choose active ratios "
+                "in Session Configuration."
+            )
+
+    # ``selected_ratio`` is the single ratio for the whole screen: the plot,
+    # statistics, delta and uncertainty budget all use it, and none of them
+    # substitutes another ratio when it is None.
 
     # Cycle Settings and Manual Exclusions keep their staged widgets; they sit
     # side by side and stack when the workspace is narrow.
@@ -550,9 +670,19 @@ def render_inspector_tab() -> None:
             selected_ratio=selected_ratio,
             cycle_range=cycle_range,
             cycle_ranges=cycle_ranges,
+            scope_container=scope_slot,
         )
+    # The settings the result was processed with, resolved once per render
+    # for the summary and the correction chain.
+    result_config = _processed_processing_config(state)
     with summary_slot:
-        _render_review_context_summary(sample, cycle_range)
+        _render_review_context_summary(
+            sample,
+            cycle_range,
+            selected_ratio=selected_ratio,
+            # The filter active at Execute, not a setting changed since.
+            result_config=result_config,
+        )
 
     st.divider()
 
@@ -653,12 +783,15 @@ def render_inspector_tab() -> None:
             selected_ratio,
             runtime_delta,
             state.display_config,
+            frame_reference=ratio_fig if ratio_fig is not None else intensity_fig,
         )
 
     # Corrections and uncertainty (if processed)
     if state.has_result:
         st.divider()
-        _render_correction_summary(sample, selected_ratio, cycle_range, cycle_ranges)
+        _render_correction_summary(
+            sample, selected_ratio, cycle_range, cycle_ranges, config=result_config,
+        )
 
 
 def _render_cycle_settings(sample: Sample) -> tuple:
@@ -669,7 +802,7 @@ def _render_cycle_settings(sample: Sample) -> tuple:
     Tuple of (start_cycle, end_cycle) for the current sample.
     """
     state = get_state()
-    n_cycles = sample.n_cycles
+    n_cycles = sample_cycle_count(sample)
 
     with st.expander("Cycle Settings", expanded=False):
         # Global vs per-sample toggle
@@ -685,7 +818,12 @@ def _render_cycle_settings(sample: Sample) -> tuple:
         if apply_global:
             # Use the minimum cycle count so the range is valid for every
             # sample; using the largest count would exceed shorter runs.
-            all_counts = [s.n_cycles for s in state.samples] if state.samples else [n_cycles]
+            # Runs with no cycle data at all are left out: counting them as 0
+            # would collapse the shared window for the whole session to 1–1.
+            all_counts = [
+                count for count in (sample_cycle_count(s) for s in (state.samples or []))
+                if count > 0
+            ]
             common_max_cycles = min(all_counts) if all_counts else n_cycles
             # Safety: must be at least 1
             common_max_cycles = max(common_max_cycles, 1)
@@ -707,13 +845,13 @@ def _render_cycle_settings(sample: Sample) -> tuple:
             # Per-sample cycle range - stored in session state by stable sample key.
             sample_key = get_sample_state_key(sample)
             range_key = f"cycle_range_{sample_key}"
-            legacy_range_key = f"cycle_range_{sample.name}"
 
             n_cycles_safe = max(1, n_cycles)
-            raw_existing_range = st.session_state.get(
-                range_key,
-                st.session_state.get(legacy_range_key, (1, n_cycles_safe)),
-            )
+            # A run without a window of its own opens at its full range; no
+            # window is ever taken from another run sharing its name.
+            raw_existing_range = st.session_state.get(range_key)
+            if raw_existing_range is None:
+                raw_existing_range = (1, n_cycles_safe)
             existing_range = clamp_cycle_range(raw_existing_range, max_cycles=n_cycles_safe)
 
             cycle_range = (1, 1) if n_cycles_safe == 1 else st.slider(
@@ -723,8 +861,10 @@ def _render_cycle_settings(sample: Sample) -> tuple:
                 value=existing_range,
                 key=f"cycle_range_slider_{sample_key}",
             )
+            # Windows are stored per run only. A name-keyed copy would be
+            # adopted by any other run sharing the name (and narrow its
+            # statistics) the first time that run is opened.
             st.session_state[range_key] = cycle_range
-            st.session_state[legacy_range_key] = cycle_range
             # Structural path avoids legacy key-prefix collisions for sample
             # names that look like widget keys, e.g. "slider_*".
             structural_ranges = st.session_state.setdefault(_CYCLE_RANGES_STATE_KEY, {})
@@ -819,6 +959,29 @@ def _align_inspector_plot_pair(*figures) -> None:
         )
 
 
+def _match_inspector_plot_frame(fig, reference) -> None:
+    """Give *fig* the plot frame of *reference*, a figure already drawn above.
+
+    Used for the delta plot below the intensity/ratio pair: the same top and
+    bottom margins and the same frame height, so the three frames match. A
+    figure needing more room (more legend rows, a taller frame) keeps it.
+    *reference* is not changed.
+    """
+    if reference is None:
+        return
+    ref_margin, own_margin = reference.layout.margin, fig.layout.margin
+    top = max(own_margin.t, ref_margin.t)
+    bottom = max(own_margin.b, ref_margin.b)
+    frame = max(
+        reference.layout.height - ref_margin.t - ref_margin.b,
+        fig.layout.height - own_margin.t - own_margin.b,
+    )
+    fig.update_layout(
+        height=top + bottom + frame, margin=dict(t=top, b=bottom),
+        legend=dict(y=1 + 12 / frame),
+    )
+
+
 def _build_inspector_download_figure(fig):
     """Fit the export header to its two-column legend, independently of the pair."""
     import plotly.graph_objects as go
@@ -839,28 +1002,24 @@ def _build_inspector_download_figure(fig):
     return download_fig
 
 
-@st.cache_data(show_spinner=False, max_entries=12)
-def _inspector_download_bytes(figure_json: str, image_format: str) -> bytes:
-    """Cache rendered downloads across Inspector reruns."""
-    import plotly.io as pio
-
-    fig = pio.from_json(figure_json)
-    return fig.to_image(format=image_format, scale=3 if image_format == "png" else 1)
-
-
-def _render_inspector_download(fig, config, *, key: str) -> None:
-    """Offer the compact export without adding another chart view."""
+def _render_inspector_plot_download(fig, config, *, key: str, observation_id: str = "") -> None:
+    """Offer the Inspector figure at its independent download size."""
     options = config["toImageButtonOptions"]
     image_format = options["format"]
-    download_fig = _build_inspector_download_figure(fig)
-    st.download_button(
-        f"Download {image_format.upper()}",
-        data=_inspector_download_bytes(download_fig.to_json(), image_format),
-        file_name=f"{options['filename']}.{image_format}",
-        mime="image/png" if image_format == "png" else "image/svg+xml",
+    figure_download.render_figure_download(
+        _build_inspector_download_figure(fig),
+        image_format=image_format,
+        filename=options["filename"],
         key=key,
-        on_click="ignore",
-        help="Export the current plot display settings and cycle window with a compact legend.",
+        scale=3 if image_format == "png" else 1,
+        scope=str(observation_id or ""),
+        source="ui/tabs/inspector.py",
+        help_text=(
+            "Downloads the whole plot with the current display settings and cycle "
+            "window; the file name includes the sample and channel. Zoom and "
+            "legend clicks made in the browser are not included; use the camera "
+            "icon in the plot toolbar to save the current view."
+        ),
     )
 
 
@@ -869,6 +1028,7 @@ def _navigate_to_sample(state, target_idx: int) -> None:
     samples = (state.result.samples if state.has_result else state.samples) or []
     if not 0 <= target_idx < len(samples):
         return
+    clear_inspector_edit_handoff()
     state.select_sample(target_idx)
     st.session_state["sample_selectbox_picker"] = samples[target_idx].observation_id
 
@@ -913,6 +1073,106 @@ def _effective_ratio_values(
     )
 
 
+# IN1 (UI/UX plan 2): the ◀ / ▶ arrows move through a chosen scope of runs.
+# "All runs" stays the default (OD9), so the arrows behave as before unless
+# the analyst picks another scope.
+INSPECTOR_NAV_ALL = "All runs"
+INSPECTOR_NAV_FILTERED = "Filtered runs"
+INSPECTOR_NAV_SAME_TYPE = "Same sample type"
+INSPECTOR_NAV_SCOPES = (INSPECTOR_NAV_ALL, INSPECTOR_NAV_FILTERED, INSPECTOR_NAV_SAME_TYPE)
+_INSPECTOR_NAV_SCOPE_KEY = "_insp_nav_scope"
+
+
+@dataclass(frozen=True)
+class InspectorNavTargets:
+    """Where the arrows go within one scope.
+
+    ``scope`` lists the session indices in the scope, in session order.
+    ``position`` is 1-based, or ``None`` when the open run is not in the
+    scope; the arrows then go to the nearest scope runs before and after it.
+    """
+
+    scope: Tuple[int, ...]
+    previous: Optional[int]
+    next: Optional[int]
+    position: Optional[int]
+
+
+def inspector_nav_scope_indices(
+    samples: Sequence[Sample],
+    current_idx: int,
+    scope: str,
+    *,
+    filtered_indices: Sequence[int] = (),
+) -> Tuple[int, ...]:
+    """Session indices in *scope*: all runs, the sidebar's filtered runs, or
+    the runs of the open run's type (STD, SMP, BLK or QC)."""
+    if scope == INSPECTOR_NAV_FILTERED:
+        return tuple(sorted(int(i) for i in filtered_indices))
+    if scope == INSPECTOR_NAV_SAME_TYPE and 0 <= current_idx < len(samples):
+        code = sample_type_code(samples[current_idx])
+        return tuple(i for i, s in enumerate(samples) if sample_type_code(s) == code)
+    return tuple(range(len(samples)))
+
+
+def inspector_nav_targets(scope: Sequence[int], current_idx: int) -> InspectorNavTargets:
+    ordered = tuple(sorted(scope))
+    previous = max((i for i in ordered if i < current_idx), default=None)
+    following = min((i for i in ordered if i > current_idx), default=None)
+    position = ordered.index(current_idx) + 1 if current_idx in ordered else None
+    return InspectorNavTargets(
+        scope=ordered, previous=previous, next=following, position=position
+    )
+
+
+def _nav_run_label(sample: Sample) -> str:
+    return f"{sample.name} · run {sample.run_number}"
+
+
+def inspector_nav_text(
+    samples: Sequence[Sample],
+    targets: InspectorNavTargets,
+    scope: str,
+) -> str:
+    """One line with the position in the scope and both destinations.
+
+    For example "◀ 021_IRMM-016 · run 21 · 22 of 43 in Filtered runs ·
+    024_LSVEC · run 24 ▶"; "start" or "end" at the ends of the scope.
+    """
+    scope_name = scope.lower() if scope != INSPECTOR_NAV_ALL else "all runs"
+    if not targets.scope:
+        if scope == INSPECTOR_NAV_FILTERED:
+            return "No runs match the sidebar filter; the arrows are off."
+        return "No runs in this scope; the arrows are off."
+    total = len(targets.scope)
+    if targets.position is not None:
+        where = f"{targets.position} of {total} in {scope_name}"
+    elif scope == INSPECTOR_NAV_FILTERED:
+        where = f"this run is hidden by the sidebar filter ({total} filtered runs)"
+    else:
+        where = f"this run is not in {scope_name} ({total} runs)"
+    before = (
+        f"◀ {_nav_run_label(samples[targets.previous])}"
+        if targets.previous is not None
+        else f"◀ start of {scope_name}"
+    )
+    after = (
+        f"{_nav_run_label(samples[targets.next])} ▶"
+        if targets.next is not None
+        else f"end of {scope_name} ▶"
+    )
+    return f"{before} · {where} · {after}"
+
+
+def _nav_button_help(
+    samples: Sequence[Sample], target: Optional[int], scope: str, *, forward: bool
+) -> str:
+    scope_name = scope.lower() if scope != INSPECTOR_NAV_ALL else "all runs"
+    if target is None:
+        return f"{'End' if forward else 'Start'} of {scope_name}"
+    return f"{'Next' if forward else 'Previous'} in {scope_name}: {_nav_run_label(samples[target])}"
+
+
 def _render_sample_header(
     sample: Sample,
     *,
@@ -920,13 +1180,18 @@ def _render_sample_header(
     selected_ratio: Optional[str] = None,
     cycle_range: Optional[tuple] = None,
     cycle_ranges: Optional[dict] = None,
+    scope_container: Any = None,
 ) -> None:
     """Render the sample header with type badge, excluded state, valid/total,
-    and Prev/Next navigation buttons."""
+    and Prev/Next navigation buttons.
+
+    The arrows' scope row ("Arrows move through" and the where-to caption) is
+    drawn in *scope_container* when given, so the tab can keep it outside the
+    pinned header; otherwise it goes in a container below the header row.
+    """
     state = get_state()
     all_samples = (state.result.samples if state.has_result else state.samples) or []
     current_idx = state.selected_sample_idx
-    n_total = len(all_samples)
 
     stype = sample.sample_type.upper()
     badge_class = f"badge-{stype.lower()[:3]}"
@@ -943,7 +1208,7 @@ def _render_sample_header(
             sample, display_config, selected_ratio, cycle_range, cycle_ranges
         )
         valid_count = len(valid_values)
-        accepted_label = f"Accepted · {selected_ratio}"
+        accepted_label = f"Accepted · {format_ratio_label(selected_ratio)}"
 
     col_name, col_run, col_cyc, col_valid, col_prev, col_next = st.columns(
         [3, 0.8, 0.8, 0.9, 0.65, 0.65]
@@ -961,7 +1226,7 @@ def _render_sample_header(
         st.metric("Run", sample.run_number)
 
     with col_cyc:
-        st.metric("Cycles", sample.n_cycles)
+        st.metric("Cycles", sample_cycle_count(sample))
 
     with col_valid:
         if valid_count is not None:
@@ -974,6 +1239,38 @@ def _render_sample_header(
         else:
             st.metric(accepted_label, "—")
 
+    # IN1: the scope selector comes first so the arrows know their targets;
+    # it is drawn in its own row below the header.
+    scope_row = scope_container if scope_container is not None else st.container()
+    with scope_row:
+        col_scope, col_where = st.columns([1.3, 4.5])
+        with col_scope:
+            if st.session_state.get(_INSPECTOR_NAV_SCOPE_KEY) not in INSPECTOR_NAV_SCOPES:
+                st.session_state[_INSPECTOR_NAV_SCOPE_KEY] = INSPECTOR_NAV_ALL
+            scope = st.selectbox(
+                "Arrows move through",
+                INSPECTOR_NAV_SCOPES,
+                key=_INSPECTOR_NAV_SCOPE_KEY,
+                help=(
+                    "All runs: every run in the session. Filtered runs: the runs "
+                    "the sidebar list shows (type tick boxes and search). Same "
+                    "sample type: runs of this run's type."
+                ),
+            )
+        filtered_indices = (
+            [i for i, _sample in sidebar_filtered_samples(all_samples, st.session_state)]
+            if scope == INSPECTOR_NAV_FILTERED
+            else ()
+        )
+        targets = inspector_nav_targets(
+            inspector_nav_scope_indices(
+                all_samples, current_idx, scope, filtered_indices=filtered_indices
+            ),
+            current_idx,
+        )
+        with col_where:
+            st.caption(inspector_nav_text(all_samples, targets, scope))
+
     with col_prev:
         # Mirrors the established selection pattern (sidebar.py:819) — commit the
         # index through the bounds-checked setter, then rerun so the tab body
@@ -981,11 +1278,11 @@ def _render_sample_header(
         if st.button(
             "◀",
             key="_insp_nav_prev_btn",
-            disabled=(current_idx <= 0),
-            help="Previous sample",
+            disabled=targets.previous is None,
+            help=_nav_button_help(all_samples, targets.previous, scope, forward=False),
             width="stretch",
             on_click=_navigate_to_sample,
-            args=(state, current_idx - 1),
+            args=(state, -1 if targets.previous is None else targets.previous),
         ):
             pass
 
@@ -993,11 +1290,11 @@ def _render_sample_header(
         if st.button(
             "▶",
             key="_insp_nav_next_btn",
-            disabled=(current_idx >= n_total - 1),
-            help="Next sample",
+            disabled=targets.next is None,
+            help=_nav_button_help(all_samples, targets.next, scope, forward=True),
             width="stretch",
             on_click=_navigate_to_sample,
-            args=(state, current_idx + 1),
+            args=(state, -1 if targets.next is None else targets.next),
         ):
             pass
 
@@ -1050,8 +1347,8 @@ def _render_intensity_section(
             sample, display_config, selected_isotope, selected_ratio, cycle_range,
         )
     plot_height = int(fig.layout.height)
-    isotope_slug = selected_isotope.replace("/", "_")
-    sample_slug = sample.name.replace("/", "_").replace("\\", "_")
+    isotope_slug = export_name_part(selected_isotope)
+    sample_slug = export_name_part(sample.name)
     intensity_plot_config = get_plotly_config(
         f"traceiso_{sample_slug}_{isotope_slug}_intensity",
         width=_INSPECTOR_PLOT_EXPORT_WIDTH,
@@ -1065,8 +1362,11 @@ def _render_intensity_section(
         key=f"inspector_intensity_main_{selected_isotope}",
         config=intensity_plot_config,
     )
-    _render_inspector_download(
-        fig, intensity_plot_config, key=f"inspector_intensity_download_{selected_isotope}",
+    _render_inspector_plot_download(
+        fig,
+        intensity_plot_config,
+        key=f"inspector_intensity_download_{get_sample_state_key(sample)}_{selected_isotope}",
+        observation_id=sample.observation_id,
     )
 
 
@@ -1075,12 +1375,18 @@ def _build_inspector_ratio_figure(sample, display_config, selected_ratio, cycle_
     state = get_state()
     iif_label = _get_iif_like_plot_label(sample, selected_ratio)
 
-    # Compute sample key and staged exclusions before building the figure so
-    # staged cycles can be overlaid on the plot (I2).
+    # Overlay only the pending change (I2): cycles the draft adds to the
+    # applied exclusions. Applied exclusions are already drawn by the plot's
+    # own excluded-cycle styling and are not "staged".
     sample_key = get_sample_state_key(sample)
     widget_key = f"excluded_{sample_key}"
-    staged_cycles_raw = st.session_state.get(widget_key, [])
-    staged_cycles = list(staged_cycles_raw) if staged_cycles_raw else None
+    n_cycles = sample_cycle_count(sample)
+    applied = {
+        int(c) for c in (sample.metadata.get("manual_exclusions") or [])
+        if 1 <= int(c) <= n_cycles
+    }
+    draft = {int(c) for c in st.session_state.get(widget_key, sorted(applied))}
+    staged_cycles = sorted(draft - applied) or None
 
     plot_height = min(int(state.plot_config.get("height", 650)), 550)
 
@@ -1134,7 +1440,9 @@ def _render_ratio_section(
         return
 
     if selected_ratio is None:
-        selected_ratio = list(sample.ratios.keys())[0]
+        # The reason is shown beside the ratio picker; plotting another ratio
+        # here would show data the operator did not select.
+        return
     st.subheader(f"Ratio — {format_ratio_label(selected_ratio)}")
 
     state = get_state()
@@ -1157,8 +1465,8 @@ def _render_ratio_section(
         f"_manual{int(manual_exclusion_mode)}_sv{selection_ver}_rv{reset_ver}"
     )
 
-    ratio_slug = selected_ratio.replace("/", "_")
-    sample_slug = sample.name.replace("/", "_").replace("\\", "_")
+    ratio_slug = export_name_part(selected_ratio)
+    sample_slug = export_name_part(sample.name)
     ratio_plot_config = get_plotly_config(
         f"traceiso_{sample_slug}_{ratio_slug}",
         width=_INSPECTOR_PLOT_EXPORT_WIDTH,
@@ -1170,15 +1478,14 @@ def _render_ratio_section(
             if "markers" in str(getattr(trace, "mode", "")):
                 trace.selected.marker.opacity = 1.0
                 trace.unselected.marker.opacity = 1.0
-        legacy_widget_key = f"excluded_{sample.name}"
-
         def _on_ratio_point_select() -> None:
+            # No name-keyed mirror: with repeated sample names it would carry
+            # one run's staged cycles into another.
             _stage_cycles_from_selection(
                 st.session_state,
                 chart_key=chart_key,
                 widget_key=widget_key,
                 selection_ver_key=selection_ver_key,
-                legacy_widget_key=legacy_widget_key,
                 sync_key=sync_key,
             )
 
@@ -1199,8 +1506,11 @@ def _render_ratio_section(
             key=chart_key,
             config=ratio_plot_config,
         )
-    _render_inspector_download(
-        fig, ratio_plot_config, key=f"inspector_ratio_download_{sample_key}_{selected_ratio}",
+    _render_inspector_plot_download(
+        fig,
+        ratio_plot_config,
+        key=f"inspector_ratio_download_{sample_key}_{selected_ratio}",
+        observation_id=sample.observation_id,
     )
     if st.button(
         "Reset ratio view",
@@ -1295,8 +1605,62 @@ _STATISTIC_ROWS = (
     "SSB-corrected mean",
     "SSB K factor",
     "δ ± 2SD",
+    # Pb-standard calibrated delta (only the chosen precision row is present).
+    "δ",
+    "Cycle scatter (SD)",
+    "Precision of the mean (SE)",
+    "Combined uncertainty / MC",
 )
 _NOT_REPORTED = "not reported"
+_UNAVAILABLE = MISSING
+_CYCLES_HEADING = "Cycles, accepted / available"
+_CYCLE_COUNTS_COLUMN = DataColumn("cycles", _CYCLES_HEADING, kind="count")
+_PERCENT_STATS_COLUMN = DataColumn("percent", "Spread (%)", kind="percent")
+# Means and cycle spreads by series: ratios and δ in the Results Summary Table
+# digits (owner decision 2026-12-18); intensities in V, which no Results column
+# shows, at four significant figures.
+_MEAN_COLUMNS = {
+    "ratio": DataColumn("value", "Mean", kind="ratio"),
+    "delta": DataColumn("value", "δ (‰)", kind="delta"),
+    "intensity": DataColumn("value", "Mean (V)", kind="working"),
+}
+_SPREAD_COLUMNS = {
+    "ratio": DataColumn("value", "Spread", kind="working", fmt=spread_formatter("ratio")),
+    "delta": DataColumn("value", "Spread (‰)", kind="working", fmt=spread_formatter("delta")),
+    "intensity": DataColumn("value", "Spread (V)", kind="working"),
+}
+_SPREAD_NEEDS_TWO_CYCLES = (
+    "SD, SE, RSD and RSE need at least two accepted cycles."
+)
+# Rows whose missing marker also needs the two-cycle note.
+_SPREAD_ROWS = ("SD", "Cycle scatter (SD)", "Precision of the mean (SE)")
+
+
+def _mean_2sd_cell(
+    mean: float, sd: Optional[float], *, of: str = "ratio", unit: str = ""
+) -> str:
+    """"Mean ± 2 SD" of cycles; the mean alone when the SD cannot be estimated.
+
+    A bare "± -" could be read as a minus sign; the SD row then shows the
+    missing marker and the table note explains it.
+    """
+    mean_text = cell_text(_MEAN_COLUMNS[of], {"value": mean})
+    if mean_text == MISSING:
+        return MISSING
+    spread = _spread_cell(2 * sd if sd is not None else None, of=of)
+    body = mean_text if spread == MISSING else f"{mean_text} ± {spread}"
+    return f"{body} {unit}".strip()
+
+
+def _spread_cell(value: Optional[float], *, of: str = "ratio", unit: str = "") -> str:
+    """SD or SE of the cycles, or the missing marker when it cannot be estimated."""
+    text = cell_text(_SPREAD_COLUMNS[of], {"value": value})
+    return f"{text} {unit}" if unit and text != MISSING else text
+
+
+def _percent_spread_cell(value: float) -> str:
+    text = cell_text(_PERCENT_STATS_COLUMN, {"percent": value})
+    return f"{text}%" if text != MISSING else text
 
 
 def _render_statistics_table(*columns: Optional[InspectorStatsColumn]) -> None:
@@ -1304,12 +1668,27 @@ def _render_statistics_table(*columns: Optional[InspectorStatsColumn]) -> None:
     series = [column for column in columns if isinstance(column, InspectorStatsColumn)]
     if not series:
         return
+    # Known rows in a fixed order, then any other reported statistic, so a
+    # value a builder supplies can never be dropped by an incomplete list.
+    names = [name for name in _STATISTIC_ROWS if any(name in c.cells for c in series)]
+    for column in series:
+        names.extend(name for name in column.cells if name not in names)
+    headings = {
+        "Mean ± 2SD": "Mean ± 2 SD of cycles",
+        "n accepted": _CYCLES_HEADING,
+        "δ ± 2SD": "δ ± 2 SD of cycles",
+    }
     rows = [
-        (name, [column.cells.get(name, _NOT_REPORTED) for column in series])
-        for name in _STATISTIC_ROWS
-        if any(name in column.cells for column in series)
+        (headings.get(name, name), [column.cells.get(name, _NOT_REPORTED) for column in series])
+        for name in names
     ]
     notes = [column.note for column in series if column.note]
+    if any(
+        column.cells.get(row) == _UNAVAILABLE
+        for column in series
+        for row in _SPREAD_ROWS
+    ):
+        notes.append(_SPREAD_NEEDS_TWO_CYCLES)
     render_statistics_table(
         ["Statistic", *[column.heading for column in series]],
         rows,
@@ -1317,17 +1696,96 @@ def _render_statistics_table(*columns: Optional[InspectorStatsColumn]) -> None:
     )
 
 
-def _render_review_context_summary(sample: Sample, cycle_range: Optional[tuple]) -> None:
+def _render_review_context_summary(
+    sample: Sample,
+    cycle_range: Optional[tuple],
+    *,
+    selected_ratio: Optional[str] = None,
+    result_config=None,
+) -> None:
     """Show the active cycle window and exclusion counts beside the selectors."""
     state = get_state()
+    filter_method = getattr(result_config or state.processing_config, "filter_method", "None")
     render_compact_metadata(
         _review_context_items(
             sample,
             cycle_range,
             apply_global=bool(getattr(state, "global_cycle_range_enabled", False)),
             staged_exclusions=st.session_state.get(f"excluded_{get_sample_state_key(sample)}"),
-        )
+            selected_ratio=selected_ratio,
+            filter_active=filter_method not in (None, "None"),
+        ),
+        tooltips=_REVIEW_CONTEXT_TOOLTIPS,
     )
+
+
+MANUAL_EXCLUSIONS_LABEL = "Manual exclusions"
+REJECTED_BY_FILTER_LABEL = "Rejected by filter"
+OTHER_EXECUTE_EXCLUSIONS_LABEL = "Other exclusions at Execute"
+_REVIEW_CONTEXT_TOOLTIPS = {
+    MANUAL_EXCLUSIONS_LABEL: (
+        "Cycles excluded by hand inside the cycle window; the number in "
+        "brackets counts the whole run."
+    ),
+    # The pipeline records no reason per masked cycle, so both texts say the
+    # attribution is inferred, by the rule the cycle hover uses (review P2-05).
+    REJECTED_BY_FILTER_LABEL: (
+        "Cycles inside the window that the processing mask set at Execute "
+        "excludes for the selected ratio, other than manual exclusions. The "
+        "mask does not record a reason: a cycle with a finite value is "
+        "attributed to the outlier filter that was active at Execute, as in "
+        "the cycle hover. A cycle that is both is counted once, as a manual "
+        "exclusion. Read only: no mask is changed."
+    ),
+    OTHER_EXECUTE_EXCLUSIONS_LABEL: (
+        "Cycles inside the window that the processing mask set at Execute "
+        "excludes and that are not attributed to the outlier filter: no "
+        "finite value, a recorded Hg-correction exclusion, or no filter "
+        "active at Execute (reason not recorded)."
+    ),
+}
+
+
+def _processing_exclusion_counts(
+    sample: Sample,
+    ratio_name: Optional[str],
+    cycle_range: Optional[tuple],
+    manual: set,
+    *,
+    filter_active: bool,
+) -> Optional[tuple[int, int]]:
+    """``(rejected by filter, other)`` in-window counts from the processing mask.
+
+    Reads the canonical processing ratio layer (``get_processing_ratio_data``)
+    and changes nothing. A cycle excluded by hand is left out of both counts,
+    so an overlap is counted once, as manual. The pipeline does not record
+    which of its checks removed a cycle; as in the cycle hover
+    (``cycle_exclusion_source``), a finite value is attributed to the outlier
+    filter when one was active at Execute, and a non-finite value, an
+    Hg-invalid cycle or any cycle without an active filter to "other".
+    """
+    if not ratio_name:
+        return None
+    data = get_processing_ratio_data(sample, ratio_name)
+    if data is None:
+        return None
+    from ui.components.cycle_hover import recorded_exclusions
+
+    values = np.asarray(data.values, dtype=float)
+    mask = np.asarray(data.mask, dtype=bool)
+    n = len(values)
+    start, end = cycle_range if cycle_range else (1, n)
+    _, hg_reasons = recorded_exclusions(sample, ratio_name)
+    by_filter = other = 0
+    for index in range(max(int(start), 1) - 1, min(int(end), n)):
+        cycle = index + 1
+        if mask[index] or cycle in manual:
+            continue
+        if filter_active and np.isfinite(values[index]) and cycle not in hg_reasons:
+            by_filter += 1
+        else:
+            other += 1
+    return by_filter, other
 
 
 def _review_context_items(
@@ -1336,14 +1794,17 @@ def _review_context_items(
     *,
     apply_global: bool,
     staged_exclusions: Optional[list] = None,
+    selected_ratio: Optional[str] = None,
+    filter_active: bool = True,
 ) -> list[tuple[str, str]]:
-    """Describe the active cycle window and committed manual exclusions.
+    """Describe the active cycle window and the exclusions inside it.
 
-    Counts come from the committed exclusion list and the resolved window, the
-    same inputs the Manual Exclusions form reports; staged edits are flagged,
-    never counted as applied.
+    Manual counts come from the committed exclusion list and the resolved
+    window, the same inputs the Manual Exclusions form reports; staged edits
+    are flagged, never counted as applied. With a ratio, cycles the processing
+    mask excludes are counted too (UI/UX small defects E1), each cycle once.
     """
-    n_cycles = sample.n_cycles
+    n_cycles = sample_cycle_count(sample)
     persisted = list(sample.metadata.get("manual_exclusions", []) or [])
     in_window, excluded_in_window = _count_exclusions_in_range(persisted, cycle_range, n_cycles)
     start, end = cycle_range if cycle_range else (1, n_cycles)
@@ -1353,8 +1814,20 @@ def _review_context_items(
         excluded += f" ({len(persisted)} in sample)"
     items = [
         ("Cycle window", f"{start}–{end} ({in_window} of {n_cycles}) · {scope}"),
-        ("Manual exclusions in window", excluded),
+        (MANUAL_EXCLUSIONS_LABEL, excluded),
     ]
+    counts = _processing_exclusion_counts(
+        sample,
+        selected_ratio,
+        cycle_range,
+        {int(c) for c in persisted},
+        filter_active=filter_active,
+    )
+    if counts is not None:
+        by_filter, other = counts
+        items.append((REJECTED_BY_FILTER_LABEL, str(by_filter)))
+        if other:
+            items.append((OTHER_EXECUTE_EXCLUSIONS_LABEL, str(other)))
     if staged_exclusions is not None and sorted(staged_exclusions) != sorted(persisted):
         items.append(("Pending", "staged exclusions not applied"))
     return items
@@ -1407,11 +1880,11 @@ def _render_intensity_stats(
     rsd_pct = (sd_val / mean_val * 100) if (n_valid > 1 and mean_val != 0) else np.nan
     rse_pct = (se_val / mean_val * 100) if (n_valid > 1 and mean_val != 0) else np.nan
 
-    mean_2s_str = format_value_with_uncertainty(mean_val, 2 * sd_val, unit="V")
-    sd_str = format_uncertainty(sd_val, unit="V")
-    se_str = format_uncertainty(se_val, unit="V")
-    rsd_intensity_str = f"{rsd_pct:.3f}%" if np.isfinite(rsd_pct) else "N/A"
-    rse_intensity_str = f"{rse_pct:.3f}%" if np.isfinite(rse_pct) else "N/A"
+    mean_2s_str = _mean_2sd_cell(mean_val, sd_val, of="intensity", unit="V")
+    sd_str = _spread_cell(sd_val, of="intensity", unit="V")
+    se_str = _spread_cell(se_val, of="intensity", unit="V")
+    rsd_intensity_str = _percent_spread_cell(rsd_pct)
+    rse_intensity_str = _percent_spread_cell(rse_pct)
     return InspectorStatsColumn(
         heading=f"{format_ratio_label(selected_isotope)} ({label})",
         cells={
@@ -1420,14 +1893,13 @@ def _render_intensity_stats(
             "SE": se_str,
             "RSD": rsd_intensity_str,
             "RSE": rse_intensity_str,
-            "n accepted": f"{n_valid}/{n_in_range}",
-            "\u03b4 \u00b1 2SD": "",
+            "n accepted": cell_text(_CYCLE_COUNTS_COLUMN, {"cycles": (n_valid, n_in_range)}),
         },
         note=(
-            "Counts are accepted/total cycles in the selected cycle window. "
+            "Counts are accepted / available cycles in the selected window. "
             "Intensity n counts the cycles accepted by the selected ratio."
             if selected_ratio
-            else "Counts are accepted/total cycles in the selected cycle window."
+            else "Counts are accepted / available cycles in the selected window."
         ),
     )
 
@@ -1437,8 +1909,14 @@ def _render_delta_section(
     selected_ratio: str,
     runtime_delta: Optional[RuntimeDeltaResult],
     display_config: DisplayConfig,
+    *,
+    frame_reference=None,
 ) -> None:
-    """Render per-cycle delta scatter plot below ratio plot when SSB/delta is enabled."""
+    """Render per-cycle delta scatter plot below ratio plot when SSB/delta is enabled.
+
+    The plot takes the paired plots' sizing and half-width column, and the
+    frame of *frame_reference* (the ratio or intensity figure drawn above).
+    """
     if runtime_delta is None:
         return
 
@@ -1482,17 +1960,24 @@ def _render_delta_section(
     )
     if delta_fig:
         _hide_plot_grids(delta_fig)
-        _apply_inspector_plot_sizing(delta_fig)
-        ratio_slug = selected_ratio.replace("/", "_")
-        sample_slug = sample.name.replace("/", "_").replace("\\", "_")
+        # The delta figure has no in-plot title; external_title gives it the
+        # pair's fixed margins and legend layout (the y-axis title no longer
+        # runs into the tick labels).
+        _apply_inspector_plot_sizing(delta_fig, external_title=True)
+        _match_inspector_plot_frame(delta_fig, frame_reference)
+        plot_height = int(delta_fig.layout.height)
+        ratio_slug = export_name_part(selected_ratio)
+        sample_slug = export_name_part(sample.name)
         delta_plot_config = get_plotly_config(
             f"traceiso_{sample_slug}_{ratio_slug}_delta",
             width=_INSPECTOR_PLOT_EXPORT_WIDTH,
             height=_INSPECTOR_PLOT_EXPORT_HEIGHT,
         )
         delta_plot_config["responsive"] = True
-        # Use the same width as the Ratio plot, positioned in the left column.
-        delta_col, _ = st.columns([0.52, 0.48])
+        # The same column split as the paired plots, in the left column; it
+        # goes full width where the pair stacks (theme container query).
+        with st.container(key="inspector_delta_plot"):
+            delta_col, _ = st.columns([0.5, 0.5])
         delta_col.plotly_chart(
             delta_fig,
             width="stretch",
@@ -1521,9 +2006,9 @@ def _render_quick_stats(
         st.caption("Process data to see statistics.")
         return
 
-    # Use selected ratio or first available
     if selected_ratio is None:
-        selected_ratio = list(sample.ratios.keys())[0]
+        # No ratio selected for this screen (explained beside the ratio picker).
+        return
 
     state = get_state()
     valid_values, label = _effective_ratio_values(
@@ -1548,11 +2033,11 @@ def _render_quick_stats(
     rsd_pct = (std_val / mean_val * 100) if (n_valid > 1 and mean_val != 0) else np.nan
     rse_pct = (se_val / mean_val * 100) if (n_valid > 1 and mean_val != 0) else np.nan
 
-    mean_2s_str = format_value_with_uncertainty(mean_val, 2 * std_val)
-    se_str = format_uncertainty(se_val)
-    sd_str = format_uncertainty(std_val)
-    rsd_str = f"{rsd_pct:.4f}%" if np.isfinite(rsd_pct) else "N/A"
-    rse_str = f"{rse_pct:.4f}%" if np.isfinite(rse_pct) else "N/A"
+    mean_2s_str = _mean_2sd_cell(mean_val, std_val)
+    se_str = _spread_cell(se_val)
+    sd_str = _spread_cell(std_val)
+    rsd_str = _percent_spread_cell(rsd_pct)
+    rse_str = _percent_spread_cell(rse_pct)
 
     cells = {
         "Mean \u00b1 2SD": mean_2s_str,
@@ -1560,7 +2045,7 @@ def _render_quick_stats(
         "SE": se_str,
         "RSD": rsd_str,
         "RSE": rse_str,
-        "n accepted": f"{n_valid}/{n_in_range}",
+        "n accepted": cell_text(_CYCLE_COUNTS_COLUMN, {"cycles": (n_valid, n_in_range)}),
     }
 
     # Standard-sample bracketing (SSB)-corrected ratio and delta values if available
@@ -1590,15 +2075,26 @@ def _render_quick_stats(
         calibrated = calibrated_delta_record(sample, selected_ratio)
         if calibrated is not None:
             statistic = state.processing_config.pb_standard_calibration.delta_precision_statistic
-            cells["\u03b4"] = f"{runtime_delta.delta:.2f} \u2030"
-            if statistic == "sd" and runtime_delta.n >= 2:
-                cells["Cycle scatter (SD)"] = f"{runtime_delta.delta_sd:.2f} \u2030"
-            elif statistic == "se" and runtime_delta.n >= 2:
-                cells["Precision of the mean (SE)"] = f"{runtime_delta.delta_se:.2f} \u2030"
+            delta = cell_text(_MEAN_COLUMNS["delta"], {"value": runtime_delta.delta})
+            cells["δ"] = f"{delta} ‰" if delta != MISSING else MISSING
+            # The chosen precision row is always listed; with fewer than two
+            # accepted cycles it shows the missing marker and the table note
+            # instead of disappearing.
+            precision_rows = {
+                "sd": ("Cycle scatter (SD)", runtime_delta.delta_sd),
+                "se": ("Precision of the mean (SE)", runtime_delta.delta_se),
+            }
+            if statistic in precision_rows:
+                row, value = precision_rows[statistic]
+                cells[row] = (
+                    _spread_cell(value, of="delta", unit="‰")
+                    if runtime_delta.n >= 2 and value is not None and np.isfinite(value)
+                    else _UNAVAILABLE
+                )
             cells["Combined uncertainty / MC"] = "Not calculated"
         else:
-            cells["\u03b4 \u00b1 2SD"] = (
-                f"{runtime_delta.delta:.2f} \u00b1 {2 * runtime_delta.delta_sd:.2f} \u2030"
+            cells["δ ± 2SD"] = _mean_2sd_cell(
+                runtime_delta.delta, runtime_delta.delta_sd, of="delta", unit="‰"
             )
 
     return InspectorStatsColumn(
@@ -1647,7 +2143,6 @@ def _stage_cycles_from_selection(
     chart_key: str,
     widget_key: str,
     selection_ver_key: str,
-    legacy_widget_key: Optional[str] = None,
     sync_key: Optional[str] = None,
 ) -> Optional[List[int]]:
     """Stage Plotly-selected cycles during its pre-render callback."""
@@ -1683,8 +2178,6 @@ def _stage_cycles_from_selection(
         _toggle_cycle_from_click(cycle_number, widget_key, session_state)
 
     staged = list(session_state.get(widget_key, []))
-    if legacy_widget_key and legacy_widget_key != widget_key:
-        session_state[legacy_widget_key] = list(staged)
 
     session_state[selection_ver_key] = (
         int(session_state.get(selection_ver_key, 0)) + 1
@@ -1697,24 +2190,19 @@ def _render_manual_exclusions(sample: Sample, cycle_range: tuple = None) -> bool
     if not sample.ratios:
         return False
 
-    n_cycles = sample.n_cycles
+    n_cycles = sample_cycle_count(sample)
     sample_key = get_sample_state_key(sample)
 
     # Load persisted exclusions (if any) as the default for the widget
     persisted = sample.metadata.get("manual_exclusions", [])
     widget_key = f"excluded_{sample_key}"
-    legacy_widget_key = f"excluded_{sample.name}"
     sync_key = f"{widget_key}__sync"
     mode_key = f"manual_exclusion_mode_{sample_key}"
     mode_reset_key = f"{mode_key}__reset"
     if sync_key in st.session_state:
         st.session_state[widget_key] = st.session_state.pop(sync_key)
-        st.session_state[legacy_widget_key] = st.session_state[widget_key]
-    elif legacy_widget_key in st.session_state and widget_key not in st.session_state:
-        st.session_state[widget_key] = st.session_state[legacy_widget_key]
     elif widget_key not in st.session_state:
         st.session_state[widget_key] = persisted
-        st.session_state[legacy_widget_key] = persisted
     if st.session_state.pop(mode_reset_key, False):
         st.session_state[mode_key] = False
 
@@ -1771,7 +2259,6 @@ def _render_manual_exclusions(sample: Sample, cycle_range: tuple = None) -> bool
             ):
                 _commit_manual_exclusions(sample, excluded_cycles)
                 st.session_state[sync_key] = sorted(excluded_cycles)
-                st.session_state[legacy_widget_key] = sorted(excluded_cycles)
                 st.session_state[mode_reset_key] = True
                 # Bump chart version so the ratio plot gets a fresh key on rerun,
                 # clearing any stale Plotly point-selection state.
@@ -1789,7 +2276,6 @@ def _render_manual_exclusions(sample: Sample, cycle_range: tuple = None) -> bool
             ):
                 restored = sorted(persisted)
                 st.session_state[sync_key] = restored
-                st.session_state[legacy_widget_key] = restored
                 chart_ver_key = f"chart_ver_{sample_key}"
                 st.session_state[chart_ver_key] = st.session_state.get(chart_ver_key, 0) + 1
                 st.rerun()
@@ -1804,7 +2290,6 @@ def _render_manual_exclusions(sample: Sample, cycle_range: tuple = None) -> bool
             ):
                 _commit_manual_exclusions(sample, [])
                 st.session_state[sync_key] = []
-                st.session_state[legacy_widget_key] = []
                 st.session_state[mode_reset_key] = True
                 chart_ver_key = f"chart_ver_{sample_key}"
                 st.session_state[chart_ver_key] = st.session_state.get(chart_ver_key, 0) + 1
@@ -1813,82 +2298,219 @@ def _render_manual_exclusions(sample: Sample, cycle_range: tuple = None) -> bool
     return bool(manual_mode)
 
 
+def _processed_processing_config(state):
+    """The ``ProcessingConfig`` the displayed result was processed with.
+
+    Each processing run records its settings in
+    ``quality_metrics["processing_scientific_identity"]``; describing the result
+    with the current settings would mislabel it once they change after
+    processing. Falls back to the current settings when no usable record exists
+    (results not produced by ``process_samples``).
+    """
+    from domain.reconstruction import ReconstructionError, restore_processing_config
+
+    result = getattr(state, "result", None)
+    quality = getattr(result, "quality_metrics", None) or {}
+    identity = quality.get("processing_scientific_identity")
+    if isinstance(identity, dict) and "processing" in identity:
+        try:
+            return restore_processing_config(identity["processing"])
+        except (ReconstructionError, TypeError, ValueError):
+            pass
+    return state.processing_config
+
+
+def _filter_description(config) -> str:
+    """Display text for a configuration's outlier rejection."""
+    from config.filtering import get_filter_method_display_name
+
+    if config is None or config.filter_method == "None":
+        return "none"
+    return (
+        f"{get_filter_method_display_name(config.filter_method)} "
+        f"({config.format_filter_parameter()})"
+    )
+
+
+def _current_filter_note(recorded_config, current_config) -> str:
+    """Note when the outlier rejection setting has changed since processing.
+
+    The statistics and budget use the rejection applied at the last Execute
+    Data Reduction, also inside a narrowed cycle window. A changed setting
+    takes effect only at the next Execute, so say so.
+    """
+    if recorded_config is None or current_config is None:
+        return ""
+    recorded = _filter_description(recorded_config)
+    current = _filter_description(current_config)
+    if recorded == current:
+        return ""
+    return (
+        f"Outlier rejection has changed since processing (now: {current}). "
+        "The statistics and uncertainty budget on this page still use the rejection "
+        "listed above; run Execute Data Reduction to apply the new setting."
+    )
+
+
+def _ratio_channels(ratio_name: Optional[str]) -> Optional[tuple]:
+    """``(numerator, denominator)`` channel names of *ratio_name*, or ``None``."""
+    parts = [part.strip() for part in str(ratio_name or "").split("/")]
+    if len(parts) != 2 or not all(parts):
+        return None
+    return parts[0], parts[1]
+
+
+def _blank_history_step(sample: Sample, ratio_name: Optional[str], mode_label: str) -> str:
+    """The blank-correction history line, claiming only what the run records.
+
+    The blank step (``domain/corrections/blank.py``) never corrects blank runs,
+    sets ``used_blank_ids`` only when a blank was assigned, records a weight
+    for every corrected channel and lists channels without a usable blank mean
+    in ``blank_uncorrected_channels`` (their raw values are kept). A ratio is
+    blank-corrected only when both of its channels carry a record; a channel
+    the run has no intensity for (an imported ratio) was never checked.
+    """
+    if sample.is_blank:
+        return "Blank correction: not applied to blank runs"
+    if not (sample.used_blank_ids or sample.used_blanks):
+        if sample.blank_corrected_intensities:
+            return f"Blank correction: requested ({mode_label}), not applied — no eligible blank"
+        return f"Requested: Blank correction: {mode_label}"
+    metadata = sample.metadata or {}
+    weights = metadata.get(BLANK_CHANNEL_WEIGHTS_KEY) or {}
+    uncorrected = [str(iso) for iso in (metadata.get("blank_uncorrected_channels") or [])]
+    if ratio_name:
+        channels = _ratio_channels(ratio_name)
+        if channels is None or any(
+            iso not in uncorrected and not weights.get(iso) for iso in channels
+        ):
+            return (
+                f"Blank correction: {mode_label}, not established for this ratio — "
+                "its channels have no blank record"
+            )
+        partial = [iso for iso in channels if iso in uncorrected]
+    else:
+        partial = uncorrected
+    if partial:
+        return (
+            f"Blank correction: {mode_label}, partial — no usable blank for "
+            f"{', '.join(partial)}; raw values kept"
+        )
+    return f"Blank correction: {mode_label}"
+
+
+# Shown for a non-governing Pb–Tl Hg record (route "pb_tl"): the subtraction
+# ran, but final availability is set by Tl normalization, not by this record.
+_HG_DIAGNOSTIC_QUALIFIER = (
+    "applied before Tl normalization; diagnostic record, "
+    "final availability set by Tl normalization"
+)
+
+
+def _correction_history(
+    sample: Sample,
+    ratio_name: Optional[str],
+    config,
+    element_config,
+) -> List[str]:
+    """Correction steps recorded for one ratio of one run, in processing order.
+
+    *config* is the setting the result was processed with. A step is described
+    as applied only from evidence the run carries: the blank assignment and
+    per-channel record, a ratio's corrected layer, or an applied correction
+    record. Rb/Kr interference has no per-monitor applied record, so it is
+    listed as requested.
+    """
+    from domain.pb_calibration_records import calibration_records
+    from domain.pb_correction_records import hg_records
+    from domain.sr_standard_calibration import sr_calibration_record
+    from ui.formatting import format_blank_mode
+
+    steps: List[str] = []
+    if config.blank_mode != "none":
+        steps.append(_blank_history_step(sample, ratio_name, format_blank_mode(config.blank_mode)))
+    if config.filter_method != "None":
+        steps.append(f"Outlier rejection: {_filter_description(config)}")
+    if element_config is None or not ratio_name:
+        return steps
+
+    def has(layer_name: str) -> bool:
+        return ratio_name in (getattr(sample, layer_name, None) or {})
+
+    normalization_ratio = get_active_internal_normalization_ratio(config, element_config)
+    russell = f"Russell's law, {normalization_ratio}" if normalization_ratio else "Russell's law"
+
+    if element_config.has_interference:
+        if config.apply_interference_correction:
+            # A mass-bias factor does not show that Rb and Kr were subtracted:
+            # a missing monitor is skipped with a warning only.
+            steps.append(
+                "Interference correction (Rb/Kr): requested; per-monitor application not recorded"
+            )
+        if has("iif_corrected_ratios"):
+            steps.append(
+                f"Mass bias correction via instrumental isotope fractionation (IIF; {russell})"
+            )
+        if sr_calibration_record(sample, ratio_name).get("status") == "applied":
+            steps.append("Sr-standard calibration")
+    else:
+        hg = hg_records(sample).get(ratio_name)
+        if hg is not None and hg.status == "applied":
+            hg_step = "Hg interference correction (²⁰⁴Hg subtracted from ²⁰⁴Pb)"
+            if not hg.governs_final:
+                hg_step += f": {_HG_DIAGNOSTIC_QUALIFIER}"
+            steps.append(hg_step)
+        if has("iif_corrected_ratios"):
+            label = (
+                "External normalization (Pb–Tl)"
+                if element_config.symbol == "Pb"
+                else "Internal normalization"
+            )
+            steps.append(f"{label} ({russell})")
+        calibration = calibration_records(sample).get(ratio_name)
+        if calibration is not None and calibration.governs_final and calibration.status == "applied":
+            steps.append(f"Pb-standard calibration (K = {calibration.k_applied:.10g})")
+        if (sample.ssb_results or {}).get(ratio_name):
+            steps.append("Standard-sample bracketing (SSB)")
+    if has("drift_corrected_ratios"):
+        steps.append("Drift correction")
+    if (sample.delta_results or {}).get(ratio_name):
+        steps.append("Delta calculation")
+    return steps
+
+
 def _render_correction_summary(
     sample: Sample,
     selected_ratio: Optional[str] = None,
     cycle_range: tuple = None,
     cycle_ranges: Optional[Dict] = None,
+    *,
+    config=_UNRESOLVED,
 ) -> None:
-    """Render summary of corrections applied and the uncertainty budget."""
+    """Render summary of corrections applied and the uncertainty budget.
+
+    ``config`` is the recorded processing configuration ``render_inspector_tab``
+    resolved for this render; a direct call without it resolves its own.
+    """
     render_panel_heading("Provenance & Budget")
     with st.expander("Correction Chain Provenance", expanded=False):
         state = get_state()
-        config = state.processing_config
-
-        corrections = []
-
-        # Blank correction
-        if config.blank_mode != "none":
-            corrections.append(f"Blank: {config.blank_mode}")
-
-        # Outlier rejection
-        if config.filter_method != "None":
-            corrections.append(
-                f"Outlier rejection: {config.filter_method} ({config.format_filter_parameter()})"
-            )
-
-        has_iif_result = bool(sample.iif_corrected_ratios)
-
-        # Element-specific
-        if state.element_config:
-            if state.element_config.has_interference:
-                if config.apply_interference_correction:
-                    corrections.append("Interference correction (Rb/Kr)")
-                if has_iif_result:
-                    ratio_name = get_active_internal_normalization_ratio(
-                        config,
-                        state.element_config,
-                    )
-                    if ratio_name:
-                        corrections.append(
-                            f"Mass bias correction via instrumental isotope fractionation (IIF; Russell's law, {ratio_name})"
-                        )
-                    else:
-                        corrections.append(
-                            "Mass bias correction via instrumental isotope fractionation (IIF; Russell's law)"
-                        )
-                    if getattr(config, "sr_session_anchoring", False):
-                        corrections.append("Sr-standard calibration")
-            else:
-                if has_iif_result:
-                    ratio_name = get_active_internal_normalization_ratio(
-                        config,
-                        state.element_config,
-                    )
-                    normalization_label = (
-                        "External normalization (Pb–Tl)"
-                        if state.element_config.symbol == "Pb"
-                        else "Internal normalization"
-                    )
-                    if ratio_name:
-                        corrections.append(
-                            f"{normalization_label} (Russell's law, {ratio_name})"
-                        )
-                    else:
-                        corrections.append(f"{normalization_label} (Russell's law)")
-                if sample.ssb_results:
-                    corrections.append("Standard-sample bracketing (SSB)")
-                if sample.delta_results:
-                    corrections.append("Delta calculation")
-
+        # The settings the result was processed with, not the current ones.
+        if config is _UNRESOLVED:
+            config = _processed_processing_config(state)
+        corrections = _correction_history(sample, selected_ratio, config, state.element_config)
         if corrections:
             for c in corrections:
                 st.markdown(f"- {c}")
         else:
             st.caption("No corrections applied.")
+        filter_note = _current_filter_note(config, state.processing_config)
+        if filter_note:
+            st.caption(filter_note)
 
-    # Uncertainty budget (runtime, based on current cycle window/masks)
-    if sample.ratios:
+    # Uncertainty budget (runtime, based on current cycle window/masks), for
+    # the screen's selected ratio only.
+    if sample.ratios and selected_ratio:
         with st.expander("Uncertainty Budget", expanded=False):
 
             state = get_state()
@@ -1898,6 +2520,7 @@ def _render_correction_summary(
             )
 
             shown_any = False
+            calculation_failed = False
             for ratio_name in ratio_names:
                 all_session = (
                     state.result.samples if state.has_result
@@ -1935,11 +2558,19 @@ def _render_correction_summary(
                         f"Uncertainty Budget ({ratio_name})",
                         exc,
                     )
+                    # The error above is the explanation; the cycle-selection
+                    # message below would point at the wrong cause.
+                    calculation_failed = True
                     continue
                 if budget is None:
                     continue
                 shown_any = True
                 st.markdown(f"**{ratio_name}**")
+                # Same rule as Uncertainty Budgets: an unavailable budget shows
+                # the engine's reason instead of totals, and a limited budget
+                # shows its scope note before them.
+                if not render_budget_scope_status(budget, streamlit_api=st):
+                    continue
 
                 components = []
                 # Engine A (Sr / internal normalisation) always displays in
@@ -1974,8 +2605,7 @@ def _render_correction_summary(
                                 val_str = format_uncertainty(contrib.value_abs)
                             else:
                                 val_str = format_uncertainty(contrib.value_rel_permil, unit="\u2030")
-                            dof = contrib.degrees_of_freedom
-                            dof_tag = " [\u03bd=\u221e]" if dof == float('inf') else f" [\u03bd={int(dof)}]"
+                            dof_tag = f" \u00b7 {_contributor_dof_tag(contrib.degrees_of_freedom)}"
                             components.append((
                                 f"{contrib.display_name}{pct}{dof_tag}",
                                 val_str,
@@ -1989,35 +2619,10 @@ def _render_correction_summary(
                     if u_blank > 0:
                         components.append(("Blank", format_uncertainty(u_blank)))
 
-                if budget.u_combined_abs > 0:
-                    k = budget.coverage_factor_k
-                    eff_dof = getattr(budget, 'effective_dof', float('inf'))
-                    dof_str = f", \u03bd_eff={eff_dof:.0f}" if eff_dof < 1000 else ""
-                    if is_abs_mode:
-                        components.append((
-                            f"**Combined u_c (k=1{dof_str})**",
-                            f"**{format_uncertainty(budget.u_combined_abs)}**",
-                        ))
-                    else:
-                        _uc_str = format_uncertainty(budget.u_combined_rel_permil, unit="\u2030")
-                        components.append((
-                            f"**Combined u_c (k=1{dof_str})**",
-                            f"**{_uc_str}**",
-                        ))
-                if budget.expanded_abs > 0:
-                    k = budget.coverage_factor_k
-                    if is_abs_mode:
-                        _ue_str = format_uncertainty(budget.expanded_abs)
-                        components.append((
-                            f"**Expanded U (k={k:.2f})**",
-                            f"**{_ue_str}**",
-                        ))
-                    else:
-                        _ue_str = format_uncertainty(budget.expanded_rel_permil, unit="\u2030")
-                        components.append((
-                            f"**Expanded U (k={k:.2f})**",
-                            f"**{_ue_str}**",
-                        ))
+                # Combined and expanded in both forms, k once (UI/UX small
+                # defects D5): the same run reads the same here and in
+                # Budget Detail, whatever the contributor rows' unit.
+                components.extend(_budget_total_rows(budget))
 
                 if components:
                     detail = [(n, v) for n, v in components if not n.startswith("**")]
@@ -2038,10 +2643,10 @@ def _render_correction_summary(
                     for n, v in totals:
                         st.markdown(f"{n}: {v}")
 
+                    # k is on the Expanded U line; the footnote does not repeat it.
                     st.caption(
                         get_k_footnote(
                             coverage_method=get_state().uncertainty_config.coverage_method,
-                            k=float(budget.coverage_factor_k),
                             sample_specific=(
                                 get_state().uncertainty_config.coverage_method
                                 == "welch_satterthwaite"
@@ -2051,5 +2656,5 @@ def _render_correction_summary(
                 else:
                     st.caption("  No uncertainty data available.")
 
-            if not shown_any:
+            if not shown_any and not calculation_failed:
                 st.caption("  No uncertainty data available for the current cycle selection.")

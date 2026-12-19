@@ -14,12 +14,39 @@ _ROLE_ELEMENT = Qt.UserRole + 1
 _ROLE_CRM = Qt.UserRole + 2
 _ROLE_RATIO = Qt.UserRole + 3
 
+#: Prefix for a tree value shown rounded (UI/UX small defects G9).
+APPROX_MARK = "≈"
+
+
+def _marked(text: str, value) -> str:
+    """Prefix *text* with "≈" when it does not read back as the stored *value*."""
+    if value is None or not text:
+        return text
+    try:
+        exact = float(text) == float(value)
+    except (TypeError, ValueError):
+        exact = False
+    return text if exact else f"{APPROX_MARK}{text}"
+
+
+def ratio_leaf_label(name: str, value, uncertainty) -> str:
+    """Tree text for a ratio leaf: a short preview, marked where rounded.
+
+    The tree condenses values (12.1729 for a stored 12.17285453); the editor
+    table shows them in full. Display only.
+    """
+    value_text = _marked(f"{value:.6g}", value)
+    uncertainty_text = _marked(format_display_uncertainty(uncertainty), uncertainty)
+    return f"{name}: {value_text} ± {uncertainty_text}"
+
 
 class CRMTreePanel(QTreeWidget):
     """Hierarchical CRM browser."""
 
     # Emitted when a CRM node is selected: (element_symbol, crm_name)
     crm_selected = pyqtSignal(str, str)
+    # Emitted when a ratio leaf is selected: (element_symbol, crm_name, ratio)
+    ratio_selected = pyqtSignal(str, str, str)
     # Emitted when an element node is selected: (element_symbol,)
     element_selected = pyqtSignal(str)
     # Emitted when nothing meaningful is selected
@@ -76,10 +103,7 @@ class CRMTreePanel(QTreeWidget):
 
                 for rname, rdata in crm.ratios.items():
                     # Ratio leaf — show value preview
-                    label = (
-                        f"{rname}: {rdata.value:.6g} ± "
-                        f"{format_display_uncertainty(rdata.uncertainty)}"
-                    )
+                    label = ratio_leaf_label(rname, rdata.value, rdata.uncertainty)
                     ratio_item = QTreeWidgetItem(crm_item, [label])
                     ratio_item.setIcon(0, style.standardIcon(QStyle.SP_FileLinkIcon))
                     ratio_item.setData(0, _ROLE_TYPE, "ratio")
@@ -111,11 +135,45 @@ class CRMTreePanel(QTreeWidget):
         return tuple(item.data(0, role) for role in (_ROLE_TYPE, _ROLE_ELEMENT, _ROLE_CRM, _ROLE_RATIO))
 
     def select_record(self, element, crm=None):
-        for item in self._items():
-            kind = "crm" if crm else "element"
-            if item.data(0, _ROLE_TYPE) == kind and item.data(0, _ROLE_ELEMENT) == element and (not crm or item.data(0, _ROLE_CRM) == crm):
-                self.setCurrentItem(item)
-                return
+        self.select_node(element, crm)
+
+    def select_node(self, element, crm=None, ratio=None):
+        """Make the node for *element*, *crm* or its *ratio* leaf current.
+
+        A ratio leaf that no longer exists falls back to its record. Signals
+        are not blocked here; callers that only re-sync the tree block them.
+        """
+        wanted = [("ratio", element, crm, ratio)] if crm and ratio else []
+        wanted.append(("crm", element, crm, None) if crm else ("element", element, None, None))
+        for key in wanted:
+            for item in self._items():
+                if self._key(item) == key:
+                    self.setCurrentItem(item)
+                    return
+
+    def has_visible_records(self) -> bool:
+        """True when the filter leaves at least one element shown."""
+        return any(
+            not self.topLevelItem(n).isHidden()
+            for n in range(self.topLevelItemCount())
+        )
+
+    def is_record_visible(self, element, crm=None) -> bool:
+        """True when the record's node is not hidden by the filter."""
+        for n in range(self.topLevelItemCount()):
+            elem_item = self.topLevelItem(n)
+            if elem_item.data(0, _ROLE_ELEMENT) != element:
+                continue
+            if elem_item.isHidden():
+                return False
+            if not crm:
+                return True
+            for m in range(elem_item.childCount()):
+                crm_item = elem_item.child(m)
+                if crm_item.data(0, _ROLE_CRM) == crm:
+                    return not crm_item.isHidden()
+            return False
+        return False
 
     def filter_text(self, text):
         self._filter = text
@@ -159,10 +217,16 @@ class CRMTreePanel(QTreeWidget):
         if node_type == "element":
             self.element_selected.emit(item.data(0, _ROLE_ELEMENT))
 
-        elif node_type in ("crm", "ratio"):
-            element = item.data(0, _ROLE_ELEMENT)
-            crm_name = item.data(0, _ROLE_CRM)
-            self.crm_selected.emit(element, crm_name)
+        elif node_type == "crm":
+            self.crm_selected.emit(item.data(0, _ROLE_ELEMENT), item.data(0, _ROLE_CRM))
+
+        elif node_type == "ratio":
+            # The leaf names its ratio, so the editor can open on that row (G3).
+            self.ratio_selected.emit(
+                item.data(0, _ROLE_ELEMENT),
+                item.data(0, _ROLE_CRM),
+                item.data(0, _ROLE_RATIO),
+            )
 
         else:
             self.selection_cleared.emit()

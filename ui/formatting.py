@@ -9,6 +9,20 @@ from file_io.report_formatting import report_uncertainty
 from file_io.sanitize import round_uncertainty_up
 
 
+# Display names for ProcessingConfig.blank_mode, shared by the settings panel
+# and every place that describes the blank correction applied.
+BLANK_MODE_LABELS = {
+    "none": "No blank correction",
+    "before": "Preceding blank",
+    "before_and_after": "Mean of adjacent blanks",
+}
+
+
+def format_blank_mode(mode: str) -> str:
+    """Return the display name of a blank-correction mode."""
+    return BLANK_MODE_LABELS.get(str(mode), str(mode))
+
+
 def _decimal_places_for(u: float, n_sig: int = 2) -> int:
     """Return the number of decimal places needed to display *u* to *n_sig* sig figs."""
     if u <= 0 or not math.isfinite(u):
@@ -59,6 +73,40 @@ def format_uncertainty(
     if unit:
         result = f"{result} {unit}"
     return result
+
+
+def budget_reports_delta(budget) -> bool:
+    """True when a budget's ``*_abs`` values are u(δ) and U(δ) in ‰.
+
+    That is the SSB engine in delta output mode (``shared_engine``); every
+    other budget carries absolute ratio units there.
+    """
+    return (
+        getattr(budget, "engine", None) == "ssb_delta"
+        and getattr(budget, "output_mode", None) == "delta"
+    )
+
+
+def format_uncertainty_unit_pair(
+    value_abs: float,
+    value_rel_permil: float,
+    *,
+    is_delta: bool,
+    bold: bool = True,
+) -> str:
+    """One uncertainty in both unit sets (UI/UX small defects D5, plan 2 UN1).
+
+    The budget's ``*_abs`` value, labelled "δ (‰)" for a delta budget and
+    "Absolute ratio" otherwise, then the relative value in ‰ of the ratio.
+    ``bold`` marks the two numbers; leave it off where the caller already
+    renders the whole text in bold.
+    """
+    first_label = "δ (‰)" if is_delta else "Absolute ratio"
+    mark = "**" if bold else ""
+    return (
+        f"{first_label} {mark}{format_uncertainty(value_abs)}{mark} · "
+        f"Relative (‰ of ratio) {mark}{format_uncertainty(value_rel_permil)}{mark}"
+    )
 
 
 def format_value_matched(

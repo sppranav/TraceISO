@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+import math
+from typing import Any, Dict, Optional
 
 
 INVALID_BUDGET_SCOPES = frozenset({"insufficient_data", "unavailable"})
@@ -24,15 +25,28 @@ UNCERTAINTY_SCOPE_SCHEMA_VERSION = "1.1"
 #: This text is shown wherever a per-ratio budget is displayed or exported and is
 #: embedded in every serialized uncertainty export through the versioned scope
 #: object below.
-CROSS_RATIO_INDEPENDENCE_NOTE = (
+#:
+#: The note is built from two parts so the app can show the Sr sentence only
+#: for the Sr engine. The exported constant is the two joined by one space and
+#: is byte-identical to the single literal it replaced, so exports and the
+#: scope schema version are unchanged.
+CROSS_RATIO_BASE_NOTE = (
     "Scalar per-ratio uncertainty budgets are not covariance-aware. Ratios are "
     "evaluated independently and no cross-ratio covariance is propagated or "
     "exported, so these budgets must not be treated as independent when several "
     "ratios are combined downstream."
     " Coverage is limited to implemented components; reference authority and "
-    "laboratory model qualification remain incomplete. Sr two-refinement "
-    "stability is not an accuracy bound."
+    "laboratory model qualification remain incomplete."
 )
+SR_REFINEMENT_NOTE = "Sr two-refinement stability is not an accuracy bound."
+CROSS_RATIO_INDEPENDENCE_NOTE = CROSS_RATIO_BASE_NOTE + " " + SR_REFINEMENT_NOTE
+
+
+def cross_ratio_note_for_engine(engine: object) -> str:
+    """The scope note for display: the Sr sentence only for the Sr engine."""
+    if engine == "internal_normalization":
+        return CROSS_RATIO_INDEPENDENCE_NOTE
+    return CROSS_RATIO_BASE_NOTE
 
 
 def uncertainty_scope_payload() -> Dict[str, object]:
@@ -84,6 +98,29 @@ def budget_scope_label(budget: Any) -> str:
             return "NOT CALCULATED"
         return "UNAVAILABLE"
     return ""
+
+
+def delta_expanded_uncertainty_permil(budget: Any) -> Optional[float]:
+    """Return the expanded uncertainty of a delta in permil, or None.
+
+    Only a budget whose reported measurand is the delta (``output_mode ==
+    "delta"``) carries ``expanded_abs`` in permil. An absolute-ratio budget,
+    such as the calibrated Pb budget of the Tl-normalized ratio, carries it in
+    ratio units and must never be drawn or tabulated as a delta uncertainty.
+    An invalid scope or a missing or non-finite value also gives None.
+    """
+    if budget is None or is_invalid_budget_scope(budget):
+        return None
+    if getattr(budget, "output_mode", "") != "delta":
+        return None
+    value = getattr(budget, "expanded_abs", None)
+    if value is None:
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def budget_scope_note(budget: Any) -> str:

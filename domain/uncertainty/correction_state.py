@@ -4,10 +4,13 @@ from config.settings import sync_uncertainty_with_processing
 
 
 def synchronize_calculation_config(uncertainty, processing, *, ssb_applied):
-    """Synchronize computed mode flags without treating this as a UI mode edit."""
+    """Synchronize computed mode flags without treating this as a UI mode edit.
+
+    Contributor selections are never changed here, and output_mode is only
+    corrected when invalid, never switched to delta.
+    """
     return sync_uncertainty_with_processing(
         uncertainty, replace(processing, enable_ssb=bool(ssb_applied)),
-        preserve_contributor_selections=True,
     )
 
 

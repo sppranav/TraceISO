@@ -28,6 +28,7 @@ from domain.pb_calibration_records import (
     governing_calibration_record,
 )
 from domain.pb_correction_records import governing_hg_record
+from domain.pb_tl_normalization_reference import canonical_pb_tl_ratio_name
 from domain.ratio_utils import normalize_ratio_name, normalize_ratio_token
 from domain.uncertainty.blank import BlankSelection
 
@@ -51,7 +52,10 @@ def resolve_normalization_isotopes(
     ratio_name = override or element_config.normalization_ratio
     if not ratio_name:
         return None
-    normalized = normalize_ratio_name(ratio_name)
+    if element_config.symbol == "Pb":
+        normalized = canonical_pb_tl_ratio_name(ratio_name)
+    else:
+        normalized = normalize_ratio_name(ratio_name)
     if not normalized or normalized.count("/") != 1:
         return None
     numerator, denominator = normalized.split("/", 1)

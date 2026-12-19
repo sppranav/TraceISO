@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 import math
 import textwrap
+from typing import Optional
 
 from openpyxl import Workbook
 from openpyxl.cell.rich_text import CellRichText, TextBlock
@@ -27,10 +28,27 @@ from domain.sr_standard_calibration import sr_calibration_record
 from domain.uncertainty.scope import is_invalid_budget_scope
 from file_io.report_formatting import report_uncertainty
 from file_io.sanitize import format_isotope_label, literal_excel_text
-from file_io.ssb_excel_writer import _header as _styled_header, _pair, _table
+from file_io.ssb_excel_writer import (
+    _header as _styled_header, _pair, _table, identified_statements, observation_label,
+)
 
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_COLUMNS = 16_384
+
+
+SR_REFINEMENT_EXPLANATION = (
+    "The Sr correction initializes the K factor from natural ratios and refines it exactly twice, each time "
+    "from the original blank-corrected intensities; the second-refinement result is reported. A "
+    "refinement-stability warning gives how far the final ratio moved between the two refinements, above "
+    "the warning threshold. It is a numerical diagnostic, not an accuracy or uncertainty statement, and it "
+    "does not enter the uncertainty budget. The fixed two-refinement result retains a truncation limitation."
+)
+
+# The fixed part of the pipeline's refinement-stability warning
+# (domain/pipeline.py:_record_sr_refinement_stability). Other warnings that
+# mention a refinement, such as a failed refinement stage, are not stability
+# warnings.
+SR_REFINEMENT_STABILITY_PHRASE = "between the first and second Sr K-factor refinements"
 
 
 @dataclass(frozen=True)
@@ -386,7 +404,8 @@ def _cycle_data(wb, result):
     _finish(ws)
 
 
-def _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config):
+def _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config,
+             reference_material=None):
     ws = wb.active
     ws.title = "Summary"
     _header(ws, 1, ["Sr scientific report", "Session context"])
@@ -421,12 +440,32 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename,
             enabled = cfg.apply_interference_correction and mass is not None and cfg.is_monitor_enabled(mass)
             rows.append((f"{term} interference correction", f"Enabled ({format_isotope_label(roles.get(monitor, 'monitor unassigned'))})" if enabled else "Disabled"))
         rows.append(("Sr-standard calibration requested", "Yes" if cfg.sr_session_anchoring else "No"))
-    records = [sr_calibration_record(s) for s in result.samples if sr_calibration_record(s)]
-    applied = next((r for r in records if r.get("status") == "applied"), None)
-    rows.append(("Sr-standard calibration applied", "Yes" if applied else "No"))
+    duplicates = Counter((s.name, s.run_number) for s in result.samples)
+    observed = [(s, record) for s in result.samples if (record := sr_calibration_record(s))]
+    applied = next((r for _s, r in observed if r.get("status") == "applied"), None)
+    if observed:
+        # One record per observation; a mixed session is counted, and each
+        # unavailable observation is named with its recorded reason.
+        unavailable = [(observation_label(s, duplicates), r.get("reason") or "No reason recorded")
+                       for s, r in observed if r.get("status") != "applied"]
+        rows += [("Sr-standard calibration: observations applied", len(observed) - len(unavailable)),
+                 ("Sr-standard calibration: observations unavailable", len(unavailable))]
+        rows += [("Sr-standard calibration unavailable", text) for text in identified_statements(unavailable)]
+    else:
+        rows.append(("Sr-standard calibration applied", "No"))
+    # The material in force, the selected one or else the element default,
+    # with the certified value the calculation used for each reported ratio.
+    from config.constants import SR_GEOREM_REFERENCE_MATERIAL
+    from file_io.run_information import (
+        contributor_cover_rows, contributor_summary, reference_cover_rows, reference_rows,
+    )
+    # The processing lookup takes the selected material (None: element default).
+    selected = (getattr(cfg, "reference_material", None) if cfg is not None
+                else reference_material) or None
+    reference = reference_rows(element_config, selected, _ratio_names(result), element_symbol="Sr")
     if applied:
         rows += [("Calibration mode", applied.get("method")),
-                 ("Calibration reference", getattr(cfg, "reference_material", None)),
+                 ("Calibration reference", reference["name"]),
                  ("Included calibration standards", len(applied.get("standards", [])))]
     drift = any(s.drift_corrected_ratios for s in result.samples)
     rows.append(("Drift applied", "Yes" if drift else "No"))
@@ -439,13 +478,22 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename,
                if (b := _budget_context(s, r)[1]) is not None}
     if len(factors) == 1:
         rows.append(("Coverage k", factors.pop()))
+    rows += reference_cover_rows(reference)
+    rows += reference_cover_rows(
+        reference_rows(element_config, SR_GEOREM_REFERENCE_MATERIAL, _ratio_names(result),
+                       element_symbol="Sr"),
+        label="Accepted reference value (u_ref_value)",
+    )
+    rows += contributor_cover_rows(contributor_summary(result))
     rows.append(("Cross-ratio scope", "No cross-ratio covariance is exported. Do not infer independence between reported ratios."))
     warnings = list(dict.fromkeys(result.warnings + [w for s in result.samples for w in s.warnings]))
-    warnings = list(dict.fromkeys(
-        "Sr refinement-stability warning recorded. The fixed two-refinement result retains a truncation limitation."
-        if "refinement" in w.lower() else w for w in warnings
-    ))
-    rows += [("Warning", warning) for warning in warnings]
+    # Only the pipeline's refinement-stability warnings are grouped as such;
+    # each is printed as recorded, and the method explanation they share once.
+    # Any other warning, a failed refinement stage included, stays a warning.
+    if any(SR_REFINEMENT_STABILITY_PHRASE in w for w in warnings):
+        rows.append(("Sr two-refinement method", SR_REFINEMENT_EXPLANATION))
+    rows += [("Refinement-stability warning" if SR_REFINEMENT_STABILITY_PHRASE in w else "Warning", w)
+             for w in warnings]
     limitations = set()
     for sample in result.samples:
         for budget in sample.uncertainty.values():
@@ -461,6 +509,8 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename,
     rows += [("Uncertainty limitation", note) for note in sorted(limitations)]
     for row in rows:
         _append(ws, row)
+        if isinstance(row[1], float) and str(row[0]).startswith("Certified"):
+            ws.cell(ws.max_row, 2).number_format = "0.###############"
         if row[0] == "Coverage k":
             ws.cell(ws.max_row, 1).value = CellRichText(
                 "Coverage ", TextBlock(InlineFont(i=True), "k"),
@@ -476,24 +526,39 @@ def _summary(wb, result, processing_config, uncertainty_config, loaded_filename,
 
 def export_sr_report(result: ProcessingResult, *, options: SrReportOptions,
                      cycle_result=None, processing_config=None, uncertainty_config=None,
-                     loaded_filename=None, element_config=None, provenance=None, include_metadata_sheets=True) -> BytesIO:
+                     loaded_filename=None, element_config=None, provenance=None, include_metadata_sheets=True,
+                     validation_result: Optional[ProcessingResult] = None,
+                     reference_material: Optional[str] = None) -> BytesIO:
+    """Write the Sr scientific report for ``result``.
+
+    ``validation_result`` is the full processed result, before the export
+    limited it to the selected ratios. The three processing checks (an
+    applied-state calibration record, the drift fit, drift for every
+    observation that has the IIF ratio) read it, so a drift fit on a ratio that
+    is not exported is still seen. Without it they read ``result``, as before.
+    The element check always reads ``result``. ``reference_material`` is the
+    selected material for the cover (None: the element default), as the
+    processing lookup takes it.
+    """
     options = resolve_sr_options(options)
     if result.element_symbol != "Sr":
         raise ValueError("The Sr report requires an Sr session")
+    evidence = validation_result if validation_result is not None else result
     if processing_config is not None:
-        if processing_config.sr_session_anchoring and not any(sr_calibration_record(s) for s in result.samples if not s.is_blank):
+        if processing_config.sr_session_anchoring and not any(sr_calibration_record(s) for s in evidence.samples if not s.is_blank):
             raise ValueError("Sr export refused: requested calibration has no applied-state record; reprocess the session")
         drift_cfg = processing_config.drift
-        if drift_cfg.enabled and not any(drift_cfg.ratio_name in s.drift_corrected_ratios for s in result.samples):
+        if drift_cfg.enabled and not any(drift_cfg.ratio_name in s.drift_corrected_ratios for s in evidence.samples):
             raise ValueError("Sr export refused: requested drift correction is unavailable; reprocess the session")
         if drift_cfg.enabled and any(
             not s.is_blank and drift_cfg.ratio_name in s.iif_corrected_ratios
-            and drift_cfg.ratio_name not in s.drift_corrected_ratios for s in result.samples
+            and drift_cfg.ratio_name not in s.drift_corrected_ratios for s in evidence.samples
         ):
             raise ValueError("Sr export refused: requested drift correction is missing for one or more observations")
     wb = Workbook()
     wb._traceiso_include_metadata_sheets = include_metadata_sheets
-    _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config)
+    _summary(wb, result, processing_config, uncertainty_config, loaded_filename, element_config,
+             reference_material)
     _results(wb, result, uncertainty_config)
     names = sr_sheet_names(options, has_detail=sr_has_detail(result))
     if "Budget_Detail" in names:

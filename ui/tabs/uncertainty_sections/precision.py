@@ -11,8 +11,10 @@ import streamlit as st
 from domain.uncertainty.scope import is_invalid_budget_scope, budget_scope_label, budget_scope_note
 
 from config.settings import UncertaintyConfig, is_russell_law_normalization_engine
+from ui.components.data_table import DataColumn, render_table
 from ui.runtime_budget_cache import build_cached_runtime_uncertainty_map
 from ui.formatting import format_uncertainty
+from ui.tabs.uncertainty_sections import shared_ui
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
     _render_equation_note_block,
@@ -24,6 +26,38 @@ from ui.utils import (
     get_sample_state_key,
     render_runtime_budget_error,
 )
+
+def precision_population_caption(
+    n_entries: int,
+    ratio_label: str,
+    *,
+    normalization_engine: bool,
+    budgets_include_standards: bool,
+) -> str:
+    """What the Diagnostics precision table counts (UI/UX plan 2 UN5).
+
+    Follows ``active_measurements`` below: included runs except blanks; with
+    an SSB/delta engine, standards are left out too. ``budgets_include_standards``
+    says whether the Budgets count (``_filter_uncertainty_budget_samples``)
+    holds standards, so the caption can say why the two counts differ.
+    """
+    entries = f"{n_entries} {'entry' if n_entries == 1 else 'entries'}"
+    blanks = shared_ui.BLANKS_HAVE_NO_BUDGET
+    if normalization_engine:
+        return (
+            f"{entries}: one per included run with a budget for {ratio_label}, "
+            f"standards included (each has its own u_prec). {blanks}"
+        )
+    text = (
+        f"{entries}: one per included run with a budget for {ratio_label}, "
+        "except blanks and standards. Standards are not listed: this engine's "
+        "precision diagnostics cover the measured samples, and u_std comes from "
+        f"their bracketing standards. {blanks}"
+    )
+    if budgets_include_standards:
+        text += " The Budgets count also includes the standards, so it is larger."
+    return text
+
 
 def _render_measurement_precision_section(
     all_samples: list,
@@ -132,14 +166,12 @@ def _render_measurement_precision_section(
         for sample in budgeted_samples
     }
     sample_options = [get_sample_state_key(sample) for sample in budgeted_samples]
-    widget_key = "uncertainty_precision_sample"
-    if st.session_state.get(widget_key) not in sample_options:
-        st.session_state[widget_key] = sample_options[0]
-    selected_sample_key = st.selectbox(
+    selected_sample_key = shared_ui.render_run_selector(
         "Sample for precision diagnostics",
-        options=sample_options,
-        format_func=lambda key: sample_labels.get(key, str(key)),
-        key=widget_key,
+        sample_options,
+        sample_labels,
+        key="uncertainty_precision_sample",
+        focus_label=shared_ui.focus_run_label(active_measurements),
     )
     selected_sample = next(
         (sample for sample in budgeted_samples if get_sample_state_key(sample) == selected_sample_key),
@@ -295,6 +327,16 @@ def _render_measurement_precision_section(
         else:
             median_label = "Median combined precision"
             max_label = "Max combined precision"
+        from ui.tabs.uncertainty_sections.summary_detail import (
+            _is_ssb_delta_budget_mode,
+        )
+
+        _population_note = precision_population_caption(
+            len(detail_df),
+            format_isotope_label(ratio_name),
+            normalization_engine=is_normalization_engine,
+            budgets_include_standards=not _is_ssb_delta_budget_mode(u_config, state),
+        )
         _render_compact_summary(
             [
                 ("Entries in table", str(len(detail_df))),
@@ -312,31 +354,57 @@ def _render_measurement_precision_section(
                 ),
             ]
         )
-        _col_cfg = {
-            "Value": st.column_config.TextColumn(format_isotope_label(ratio_name)),
-            "u_prec": st.column_config.NumberColumn("u_prec", format="%.8f"),
-            "cycle SD": st.column_config.NumberColumn("cycle SD", format="%.8f"),
-            "cycle SE": st.column_config.NumberColumn("cycle SE", format="%.8f"),
-            "u_std": st.column_config.NumberColumn("u_std", format="%.8f"),
-            "u_local_precision": st.column_config.NumberColumn("u_local_precision", format="%.8f"),
-            "u_prec (‰)": st.column_config.NumberColumn("u_prec (‰)", format="%.4f"),
-            "u_std (‰)": st.column_config.NumberColumn("u_std (‰)", format="%.4f"),
-            "u_local_precision (‰)": st.column_config.NumberColumn("u_local_precision (‰)", format="%.4f"),
-            "ν_prec": st.column_config.TextColumn("ν"),
-            "ν_std": st.column_config.TextColumn("ν_std"),
-            "ν_local": st.column_config.TextColumn("ν_combined"),
-        }
-        st.dataframe(
-            _format_measurement_precision_detail_dataframe(
-                detail_df,
-                is_engine_a=is_normalization_engine,
-                show_u_prec=show_u_prec,
-                show_u_std=show_u_std,
-            ),
-            width="stretch",
-            hide_index=True,
-            column_config=_col_cfg,
+        st.caption(_population_note)
+        display_df = _format_measurement_precision_detail_dataframe(
+            detail_df,
+            is_engine_a=is_normalization_engine,
+            show_u_prec=show_u_prec,
+            show_u_std=show_u_std,
         )
+        render_table(
+            _precision_detail_columns(display_df, ratio_name),
+            display_df.to_dict("records"),
+            key="precision_detail_table",
+        )
+
+
+_COMBINED_PRECISION_TIP = "u_prec and u_std combined by root sum of squares"
+#: Readable headings; the frame keeps its column names.
+_PRECISION_HEADERS = {
+    "u_local_precision": ("Combined precision", _COMBINED_PRECISION_TIP),
+    "u_local_precision (\u2030)": ("Combined precision (\u2030)", _COMBINED_PRECISION_TIP),
+    "\u03bd_local": (
+        "\u03bd_combined",
+        "Welch-Satterthwaite degrees of freedom of the combined precision",
+    ),
+}
+def _precision_detail_columns(display_df: pd.DataFrame, ratio_name: str) -> list[DataColumn]:
+    """Columns of the precision detail table (C5) for the shared table.
+
+    Keys are the display frame's columns; ``u_local_precision`` (u_prec and
+    u_std combined by root sum of squares) is headed "Combined precision", as
+    on the Overview tab.
+    """
+    columns = []
+    for name in display_df.columns:
+        header, tooltip = _PRECISION_HEADERS.get(name, (name, ""))
+        if name == "Value":
+            header = format_isotope_label(ratio_name)
+        if name == "n":
+            # The budget's cycle count, accepted only: the recorded count is
+            # not in this table, so the Results heading "Cycles, accepted /
+            # recorded" would claim a second number that is not shown.
+            header = "Accepted cycles"
+        if name.startswith("ν"):
+            kind = "dof"
+            tooltip = tooltip or "Degrees of freedom"
+        else:
+            kind = {
+                "Sample": "sample", "Run": "run", "Type": "type", "Value": "ratio",
+                "n": "count", "u_prec mode": "text", "Bracketing standards": "text",
+            }.get(name, "working")
+        columns.append(DataColumn(name, header, kind=kind, tooltip=tooltip, numeric=name == "Run"))
+    return columns
 
 
 def _extract_measurement_precision_metrics(budget) -> Dict[str, float]:
@@ -500,14 +568,7 @@ def _format_measurement_precision_detail_dataframe(
     if "_sample_key" in display_df.columns:
         display_df = display_df.drop(columns=["_sample_key"])
     if "Value" in display_df.columns:
-        display_df["Value"] = display_df["Value"].map(
-            lambda v: f"{float(v):.8f}" if float(v) != 0.0 else "—"
-        )
-    for column in ("ν_prec", "ν_std", "ν_local"):
-        if column in display_df.columns:
-            display_df[column] = display_df[column].map(
-                lambda value: "∞" if value == float("inf") else str(int(round(float(value))))
-            )
+        display_df["Value"] = display_df["Value"].where(display_df["Value"].ne(0.0))
     if is_engine_a:
         drop_cols = [
             c for c in (

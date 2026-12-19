@@ -40,6 +40,10 @@ def on_new_file_loaded(state: "AppState") -> None:
     state.invalidate_processed_result()
     _clear_runtime_budgets()
     _clear_drift_preview()
+    # A failed run of the previous data says nothing about this data.
+    from ui.utils import clear_run_failure
+
+    clear_run_failure()
 
 
 def on_classification_changed(state: "AppState") -> None:

@@ -15,7 +15,7 @@ from config.settings import DriftConfig, KappaAssignment, KappaFactor, Processin
 
 
 EFFECTIVE_CONFIG_SCHEMA_NAME = "traceiso.effective_configuration"
-EFFECTIVE_CONFIG_SCHEMA_VERSION = "2.4"
+EFFECTIVE_CONFIG_SCHEMA_VERSION = "2.6"
 #: ``1.0`` records remain readable. They are *narrower*, not equivalent: they
 #: carry no reference contents, no custom contributor definitions, no profile
 #: defaults and no per-sample applicability, so a 1.0 digest cannot distinguish
@@ -33,7 +33,21 @@ EFFECTIVE_CONFIG_SCHEMA_VERSION = "2.4"
 #: ``pb_tl_standard_calibration`` / ``pb_calibrated_delta`` semantics. An older
 #: record never claims an enabled calibration.
 #: 2.3 adds explicit Sr calibration-standard observation IDs and a separate output layer.
-EFFECTIVE_CONFIG_READABLE_VERSIONS = ("1.0", "2.0", "2.1", "2.2", "2.3", "2.4")
+#: 2.5 adds ``uncertainty.pb_tl_norm_ratio_u_ratio_name``: the Tl pair a session
+#: Tl standard uncertainty was entered for. An older record has no such key and
+#: reads as the record's active Tl pair: the input was labelled with that pair.
+#:
+#: ``2.6`` adds no field. ``uncertainty.contributor_enabled`` kept its name while
+#: what the app writes into it changed (X1 fix, 2026-12-15): from 2.6 it holds
+#: only the analyst's deliberate selections, plus the Sr/Pb-Tl preset where it
+#: differs from the engine default. In an older record an entry may be a
+#: checkbox default saved by drawing Uncertainty -> Configure. Every version is
+#: applied the same way: an entry is used as recorded, and a contributor
+#: without one follows its default for the recorded engine and SSB/delta state.
+#: A 2.5 record is read with that historical meaning and never relabelled 2.6.
+EFFECTIVE_CONFIG_READABLE_VERSIONS = ("1.0", "2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6")
+_SCIENTIFIC_INPUTS_VERSIONS = ("2.4", "2.5", "2.6")
+_PRE_DELIBERATE_SELECTION_VERSIONS = ("1.0", "2.0", "2.1", "2.2", "2.3", "2.4", "2.5")
 _PRE_SEMANTICS_VERSIONS = ("1.0", "2.0")
 _PRE_CALIBRATION_VERSIONS = ("1.0", "2.0", "2.1")
 _CALIBRATION_SEMANTICS_KEYS = ("pb_tl_standard_calibration", "pb_calibrated_delta")
@@ -48,6 +62,9 @@ CURRENT_CORRECTION_SEMANTICS: Mapping[str, str] = {
 }
 #: Reading of the Hg flag in a record older than ``2.1``.
 LEGACY_PB_HG_CORRECTION_SEMANTICS = "pb_hg_correction.legacy_unversioned"
+#: Readings of ``uncertainty.contributor_enabled`` (see ``2.6`` above).
+CONTRIBUTOR_SELECTION_SEMANTICS = "contributor_selection.deliberate.v1"
+LEGACY_CONTRIBUTOR_SELECTION_SEMANTICS = "contributor_selection.legacy_may_include_render_defaults"
 
 
 def _canonical_json(value: Mapping[str, Any]) -> str:
@@ -103,14 +120,14 @@ class EffectiveConfiguration:
                 f"Unsupported effective-configuration version {self.schema_version!r}; "
                 f"this build reads {', '.join(EFFECTIVE_CONFIG_READABLE_VERSIONS)}."
             )
-        if self.schema_version != "2.4" and self.scientific_inputs:
-            raise ValueError("scientific_inputs requires effective-configuration version 2.4")
+        if self.schema_version not in _SCIENTIFIC_INPUTS_VERSIONS and self.scientific_inputs:
+            raise ValueError("scientific_inputs requires effective-configuration version 2.4 or later")
         if self.schema_version in _PRE_SEMANTICS_VERSIONS and self.correction_semantics:
             raise ValueError(
                 f"Effective-configuration version {self.schema_version} does not define "
                 "correction_semantics."
             )
-        if self.schema_version not in ("2.3", "2.4") and (
+        if self.schema_version not in ("2.3", *_SCIENTIFIC_INPUTS_VERSIONS) and (
             "sr_standard_calibration" in self.correction_semantics
             or (self.processing or {}).get("sr_calibration_standard_ids")
         ):
@@ -127,7 +144,7 @@ class EffectiveConfiguration:
 
     def canonical_payload(self) -> Dict[str, Any]:
         payload = asdict(self)
-        if self.schema_version != "2.4":
+        if self.schema_version not in _SCIENTIFIC_INPUTS_VERSIONS:
             payload.pop("scientific_inputs", None)
         if self.schema_version in _PRE_SEMANTICS_VERSIONS:
             # A historical record digests over the fields it was written with.
@@ -223,3 +240,17 @@ def pb_hg_correction_semantics(config: EffectiveConfiguration) -> str:
     if config.schema_version in _PRE_SEMANTICS_VERSIONS:
         return LEGACY_PB_HG_CORRECTION_SEMANTICS
     return str(config.correction_semantics.get("pb_hg_correction", "") or "")
+
+
+def contributor_selection_semantics(config: EffectiveConfiguration) -> str:
+    """What the entries of ``uncertainty.contributor_enabled`` in this record are.
+
+    From ``2.6`` they are deliberate selections. In older records, written by
+    TraceISO 1.0.0 or a development build before the X1 fix, an entry may be a
+    checkbox default saved by drawing Configure, so an entry there does not
+    show an analyst's choice. The entries were applied as recorded either way;
+    this tells a reader how far they can be read as intent, not what was used.
+    """
+    if config.schema_version in _PRE_DELIBERATE_SELECTION_VERSIONS:
+        return LEGACY_CONTRIBUTOR_SELECTION_SEMANTICS
+    return CONTRIBUTOR_SELECTION_SEMANTICS

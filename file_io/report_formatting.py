@@ -1,8 +1,8 @@
-"""Shared human-report formatting for CSV and Excel.
+"""Human-report formatting for the Excel reports.
 
-JSON and HDF5 remain canonical full-precision interchange formats.  Ceiling
-rounding is a conservative TraceISO reporting policy, not a mandatory GUM
-rounding rule.
+The CSV, JSON and HDF5 exports carry full-precision values (CSV since
+2026-12-14, owner decision 1b).  Ceiling rounding is a conservative TraceISO
+reporting policy, not a mandatory GUM rounding rule.
 """
 
 from __future__ import annotations

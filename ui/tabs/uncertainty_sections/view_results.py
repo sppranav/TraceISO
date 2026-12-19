@@ -56,7 +56,13 @@ def render_results_view(
             state,
             context,
         )
-        shared_ui.render_session_metric_strip(aggregate, u_config)
+        shared_ui.render_session_metric_strip(
+            aggregate,
+            u_config,
+            population_note=shared_ui.budget_population_caption(
+                summary_detail_section._is_ssb_delta_budget_mode(u_config, state)
+            ),
+        )
 
     budget_rows = summary_detail_section._render_summary_table(
         filtered_samples,

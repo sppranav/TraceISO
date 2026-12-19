@@ -96,6 +96,11 @@ def render_custom_ratio_creator(
     examples = _ratio_examples(available_isotopes, getattr(element_config, "symbol", None))
     example_text = ", ".join(examples) if examples else "Numerator/Denominator"
 
+    # The caller reruns right after a successful Add, so the messages of that
+    # submission are kept in session state and shown here on the next render.
+    feedback_key = f"{key}_feedback"
+    _render_feedback(st.session_state.pop(feedback_key, None))
+
     # Creation is occasional; routine ratio selection stays visible above it.
     with st.expander("Create custom ratio", expanded=False):
         st.caption(f"Type ratio names separated by commas (e.g., {example_text}).")
@@ -131,8 +136,11 @@ def render_custom_ratio_creator(
                 return None
 
             created_ratios = []
+            messages = []
             for single_ratio in ratio_inputs:
-                result = _create_single_ratio(target_samples, single_ratio, available_isotopes)
+                result = _create_single_ratio(
+                    target_samples, single_ratio, available_isotopes, messages,
+                )
                 if result:
                     created_ratios.append(result)
 
@@ -143,11 +151,26 @@ def render_custom_ratio_creator(
                 state.selected_ratios = selected | set(created_ratios)
                 st.session_state["_ratio_selection_external_update"] = True
 
-                st.success(f"✓ Created {len(created_ratios)} ratio(s): {', '.join(created_ratios)}")
+                messages.append(
+                    ("success", f"✓ Created {len(created_ratios)} ratio(s): {', '.join(created_ratios)}")
+                )
+                st.session_state[feedback_key] = messages
                 return created_ratios[0]  # Return first one to trigger rerun
+            _render_feedback(messages)
             return None
 
     return None
+
+
+def _add_message(messages, level: str, text: str) -> None:
+    messages.append((level, text))
+
+
+def _render_feedback(messages) -> None:
+    """Show ``(level, text)`` messages collected while creating ratios."""
+    render = {"success": st.success, "info": st.info, "warning": st.warning, "error": st.error}
+    for level, text in messages or ():
+        render.get(level, st.info)(text)
 
 
 def _ratio_examples(
@@ -212,10 +235,14 @@ def _compute_ratio_cycle_data(
     intensities: Dict[str, CycleData],
     numerator: str,
     denominator: str,
-) -> Tuple[Optional[CycleData], int, int]:
-    """Compute a ratio from an intensity layer and report masked-cycle counts."""
+) -> Tuple[Optional[CycleData], Set[int], Set[int]]:
+    """Compute a ratio from one intensity layer.
+
+    Returns the ratio and the 0-based cycles masked for a zero denominator and,
+    separately, for any other missing or non-finite value.
+    """
     if numerator not in intensities or denominator not in intensities:
-        return None, 0, 0
+        return None, set(), set()
 
     num_data = intensities[numerator]
     den_data = intensities[denominator]
@@ -233,8 +260,8 @@ def _compute_ratio_cycle_data(
     ratio_mask = num_data.mask & den_data.mask & ~invalid_cycles
     return (
         CycleData(values=ratio_values, mask=ratio_mask),
-        int(np.sum(zero_denom)),
-        int(np.sum(invalid_cycles & ~zero_denom)),
+        {int(i) for i in np.flatnonzero(zero_denom)},
+        {int(i) for i in np.flatnonzero(invalid_cycles & ~zero_denom)},
     )
 
 
@@ -244,7 +271,15 @@ def _add_ratio_to_sample_layers(
     denominator: str,
     ratio_name: str,
 ) -> Tuple[int, int, int]:
-    """Add a ratio to raw, blank-corrected, and corrected layers when possible."""
+    """Add a ratio to raw, blank-corrected, and corrected layers when possible.
+
+    Returns the number of layers added and the masked-cycle counts summed over
+    them (zero denominator; other non-finite).
+
+    When the run already has manual cycle exclusions, the new ratio inherits
+    them through the intensity masks. It is also added to the pre-exclusion
+    snapshot, so clearing the exclusions later re-includes its cycles as well.
+    """
     added = 0
     zero_denom_count = 0
     non_finite_count = 0
@@ -260,7 +295,7 @@ def _add_ratio_to_sample_layers(
         if not source or target is None or ratio_name in target:
             continue
 
-        ratio_cd, zero_count, non_finite = _compute_ratio_cycle_data(
+        ratio_cd, zero_idx, non_finite_idx = _compute_ratio_cycle_data(
             source,
             numerator,
             denominator,
@@ -270,47 +305,90 @@ def _add_ratio_to_sample_layers(
 
         target[ratio_name] = ratio_cd
         added += 1
-        zero_denom_count += zero_count
-        non_finite_count += non_finite
+        zero_denom_count += len(zero_idx)
+        non_finite_count += len(non_finite_idx)
+        _register_in_exclusion_snapshot(
+            sample, source_attr, target_attr, numerator, denominator,
+            ratio_name, ratio_cd, zero_idx | non_finite_idx,
+        )
 
     return added, zero_denom_count, non_finite_count
+
+
+def _register_in_exclusion_snapshot(
+    sample: Sample,
+    source_attr: str,
+    target_attr: str,
+    numerator: str,
+    denominator: str,
+    ratio_name: str,
+    ratio_cd: CycleData,
+    invalid_cycles: Set[int],
+) -> None:
+    """Record the new ratio's mask without manual exclusions, if any are applied.
+
+    Built from the snapshot's intensity masks, so it differs from the ratio's
+    current mask only at the manually excluded cycles. Invalid cycles (zero or
+    non-finite) stay masked.
+    """
+    from ui.edit_actions import extend_original_mask_snapshot, original_masks_snapshot
+
+    snapshot = original_masks_snapshot(sample)
+    if snapshot is None:
+        return
+    source_masks = snapshot.get(source_attr) or {}
+    num_mask = source_masks.get(numerator)
+    den_mask = source_masks.get(denominator)
+    n = len(ratio_cd.mask)
+    if num_mask is None or den_mask is None or len(num_mask) != n or len(den_mask) != n:
+        # No pre-exclusion record of the channels: keep the current mask, as
+        # before this snapshot entry existed.
+        unexcluded = ratio_cd.mask
+    else:
+        invalid = np.zeros(n, dtype=bool)
+        invalid[sorted(i for i in invalid_cycles if 0 <= i < n)] = True
+        unexcluded = np.asarray(num_mask, dtype=bool) & np.asarray(den_mask, dtype=bool) & ~invalid
+    extend_original_mask_snapshot(sample, target_attr, ratio_name, unexcluded)
 
 
 def _create_single_ratio(
     samples: List[Sample],
     ratio_input: str,
     available_isotopes: Set[str],
+    messages: List[Tuple[str, str]],
 ) -> Optional[str]:
     """Create a single ratio from input string.
 
-    Returns the ratio name if successful, None otherwise.
+    Returns the ratio name if successful, None otherwise. Messages for the
+    operator are appended to *messages* as ``(level, text)``; the creator shows
+    them, after the rerun when a ratio was added.
     """
     if not ratio_input:
         return None
 
     # Parse ratio name
     if "/" not in ratio_input:
-        st.error(f"'{ratio_input}' - Ratio must be in format: Numerator/Denominator (e.g., 208Pb/206Pb)")
+        _add_message(messages, "error", f"'{ratio_input}' - Ratio must be in format: Numerator/Denominator (e.g., 208Pb/206Pb)")
         return None
 
     parts = ratio_input.split("/")
     if len(parts) != 2:
-        st.error(f"'{ratio_input}' - Ratio must have exactly one '/' separator")
+        _add_message(messages, "error", f"'{ratio_input}' - Ratio must have exactly one '/' separator")
         return None
 
     numerator = parts[0].strip()
     denominator = parts[1].strip()
 
     if numerator == denominator:
-        st.error(f"'{ratio_input}' - Numerator and denominator must be different!")
+        _add_message(messages, "error", f"'{ratio_input}' - Numerator and denominator must be different!")
         return None
 
     if numerator not in available_isotopes:
-        st.error(f"'{ratio_input}' - Isotope '{numerator}' not found. Available: {', '.join(sorted(available_isotopes))}")
+        _add_message(messages, "error", f"'{ratio_input}' - Isotope '{numerator}' not found. Available: {', '.join(sorted(available_isotopes))}")
         return None
 
     if denominator not in available_isotopes:
-        st.error(f"'{ratio_input}' - Isotope '{denominator}' not found. Available: {', '.join(sorted(available_isotopes))}")
+        _add_message(messages, "error", f"'{ratio_input}' - Isotope '{denominator}' not found. Available: {', '.join(sorted(available_isotopes))}")
         return None
 
     ratio_name = f"{numerator}/{denominator}"
@@ -343,12 +421,14 @@ def _create_single_ratio(
 
     if n_added > 0:
         if n_masked_zero_denom > 0:
-            st.warning(
+            _add_message(
+                messages, "warning",
                 f"Masked {n_masked_zero_denom} cycle(s) with zero denominator "
                 f"while creating '{ratio_name}'."
             )
         if n_masked_non_finite > 0:
-            st.warning(
+            _add_message(
+                messages, "warning",
                 f"Masked {n_masked_non_finite} additional non-finite cycle(s) "
                 f"while creating '{ratio_name}'."
             )
@@ -361,13 +441,13 @@ def _create_single_ratio(
             # Auto-select it and signal the ratio manager to refresh its widget.
             state.selected_ratios = selected | {ratio_name}
             st.session_state["_ratio_selection_external_update"] = True
-            st.success(f"'{ratio_name}' already exists - now added to selected ratios")
+            _add_message(messages, "success", f"'{ratio_name}' already exists - now added to selected ratios")
             return ratio_name  # Return to trigger rerun
 
-        st.info(f"'{ratio_name}' already exists and is already selected")
+        _add_message(messages, "info", f"'{ratio_name}' already exists and is already selected")
         return None
 
-    st.error(f"'{ratio_name}' - Could not create ratio, missing isotope data")
+    _add_message(messages, "error", f"'{ratio_name}' - Could not create ratio, missing isotope data")
     return None
 
 
@@ -414,24 +494,28 @@ def render_ratio_manager(
     # to be silently undone on every rerun.
     multiselect_key = f"{key}_multiselect"
     _external_update = st.session_state.pop("_ratio_selection_external_update", False)
-    if _external_update and multiselect_key in st.session_state:
-        del st.session_state[multiselect_key]
+    if _external_update or multiselect_key not in st.session_state:
+        # Write the value rather than delete the key: only a value set through
+        # session state is sent to the browser (proto.set_value), and a mounted
+        # widget otherwise keeps its own, possibly stale, selection (A3 Note 2).
+        # An absent key (first render, or the section shown again after its
+        # widget was dropped) is seeded from the stored selection.
+        st.session_state[multiselect_key] = [r for r in ratio_list if r in state.selected_ratios]
 
     # Multiselect for ratio selection
     st.caption(
-        "**Ratios available for review and export** — limits ratio choices in "
-        "Sample Inspector, Instrumental Drift, Results & Statistics, "
-        "Uncertainty Budgets, and Export."
+        "**Ratios for review and export** · only selected ratios are offered "
+        "in the other tabs."
     )
+    # No default: the key holds the value (a default as well would warn).
     selected = st.multiselect(
         "Active Ratios",
         options=ratio_list,
-        default=list(state.selected_ratios & set(ratio_list)),
         key=multiselect_key,
         label_visibility="collapsed",
     )
 
     state.selected_ratios = set(selected)
 
-    st.caption(f"Total: {len(ratio_list)} available | {len(selected)} selected")
+    st.caption(f"{len(selected)} of {len(ratio_list)} ratios selected")
 

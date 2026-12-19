@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
 from domain.uncertainty.scope import is_invalid_budget_scope, budget_scope_label, budget_scope_note
@@ -11,7 +10,7 @@ from config.settings import UncertaintyConfig
 from domain.uncertainty.propagation import u_certified_value
 from domain.uncertainty.runtime import _resolve_crm_certified_value
 from ui.formatting import format_uncertainty
-from ui.components.table_utils import style_status_column
+from ui.components.table_utils import contributor_row, render_status_table
 from ui.runtime_budget_cache import get_cached_runtime_budget
 from ui.tabs.uncertainty_sections.common import (
     _render_compact_summary,
@@ -174,22 +173,12 @@ def _render_crm_certified_value_section(
     st.markdown("### Contribution Details")
 
     rows = [
-        {
-            "Contributor": crm_contributor.display_name,
-            "Status": "ACTIVE" if crm_contributor.is_active else "MISSING",
-            "u(x) absolute": format_uncertainty(crm_contributor.value_abs)
-            if crm_contributor.is_active
-            else "0",
-            "u(x) relative (‰)": format_uncertainty(crm_contributor.value_rel_permil, unit="‰")
-            if crm_contributor.is_active
-            else "0 ‰",
-            "Variance share (%)": round(crm_contributor.percentage_contribution, 1),
-            "DoF": "∞"
-            if crm_contributor.degrees_of_freedom == float("inf")
-            else f"{float(crm_contributor.degrees_of_freedom):.1f}",
-        }
+        contributor_row(
+            crm_contributor,
+            status="MISSING",
+        )
     ]
-    st.dataframe(style_status_column(pd.DataFrame(rows)), width="stretch", hide_index=True)
+    render_status_table(rows, key="crm_contribution_details")
 
     # Equation
     st.markdown("### Propagation")

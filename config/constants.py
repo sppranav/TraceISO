@@ -1,6 +1,6 @@
 """Application defaults and configuration constants."""
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 COVERAGE_FACTOR_K = 2.0
 DEFAULT_OUTLIER_THRESHOLD_SD = 2.0

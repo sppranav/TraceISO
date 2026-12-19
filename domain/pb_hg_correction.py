@@ -333,7 +333,10 @@ def build_pb_tl_hg_record(
 
     Nothing here rejects a cycle or changes availability. The counters report
     support cycles the legacy chain keeps although their corrected 204Pb is not
-    finite and positive, and valid Tl-normalized cycles with a zero K factor.
+    finite and positive, and canonical processing-support cycles whose Tl
+    normalization K factor is not finite and positive (a zero, negative or
+    non-finite measured Tl ratio). Mass-bias correction gives those cycles a NaN
+    f and K, so neither the Hg-corrected nor the Tl-normalized layer keeps them.
     """
     interference = sample.interference_corrected_ratios.get(ratio_name)
     iif = sample.iif_corrected_ratios.get(ratio_name)
@@ -359,9 +362,18 @@ def build_pb_tl_hg_record(
         with np.errstate(invalid="ignore"):
             valid_204 = np.isfinite(corrected_204) & (corrected_204 > 0.0)
         n_nonpositive = int(np.sum(mask & ~valid_204))
-    n_zero_k = 0
-    if iif is not None and target_k is not None and len(target_k) == len(iif.mask):
-        n_zero_k = int(np.sum(np.asarray(iif.mask, dtype=bool) & (np.asarray(target_k) == 0.0)))
+    # Counted on the canonical processing support: an invalid K also gives a NaN
+    # f_tl, so the Hg step has already removed the cycle from ``interference``.
+    n_invalid_k = 0
+    processing = get_processing_ratio_data(sample, ratio_name)
+    if (
+        processing is not None and target_k is not None
+        and len(target_k) == len(processing.mask)
+    ):
+        k = np.asarray(target_k, dtype=float)
+        with np.errstate(invalid="ignore"):
+            valid_k = np.isfinite(k) & (k > 0.0)
+        n_invalid_k = int(np.sum(np.asarray(processing.mask, dtype=bool) & ~valid_k))
     return HgCorrectionRecord(
         status=APPLIED,
         source=SOURCE_TL,
@@ -370,7 +382,7 @@ def build_pb_tl_hg_record(
         support_mask_sha256=mask_sha256(mask),
         diagnostics={
             "n_nonpositive_corrected_204Pb_on_support": n_nonpositive,
-            "n_zero_normalization_k_on_support": n_zero_k,
+            "n_invalid_normalization_k_on_support": n_invalid_k,
             "tl_normalized_output_present": int(iif is not None),
         },
         **base,

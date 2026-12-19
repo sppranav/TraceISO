@@ -8,7 +8,7 @@ import streamlit as st
 
 from domain.models import Sample
 from ui.theme import get_theme
-from ui.config_plotly import get_plotly_config
+from ui.config_plotly import chart_export_name, get_plotly_config, session_export_stem
 
 
 def render_run_sequence(
@@ -204,7 +204,7 @@ def render_run_sequence(
         fig,
         width="stretch",
         key="run_sequence_chart",
-        config=get_plotly_config(),
+        config=get_plotly_config(chart_export_name(session_export_stem(), "RunSequence")),
     )
 
 

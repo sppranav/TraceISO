@@ -1253,3 +1253,31 @@ def derive_ratio_from_certified(
     if not (math.isfinite(value) and math.isfinite(uncertainty)):
         return None
     return value, uncertainty
+
+
+def derivation_inputs_used(
+    target_ratio: str,
+    ratios: Dict[str, CertifiedRatio],
+) -> Tuple[str, ...]:
+    """The stored ratios a derivation of *target_ratio* is calculated from.
+
+    Follows the same path as :func:`derive_ratio_from_certified` (the app
+    solver's derivation node, whose sensitivities are keyed by the original
+    inputs), so the names are the inputs actually used. Sorted; empty when
+    the target cannot be derived. Display only: nothing is computed that the
+    derivation itself does not compute.
+    """
+    target = _norm_ratio(target_ratio) or target_ratio.strip()
+    if not target or target.count("/") != 1:
+        return ()
+    raw = collect_derivation_inputs(ratios).usable
+    if target in raw:
+        return (target,)
+    try:
+        from config.reference_materials import _derive_certified_ratio_node
+    except Exception:
+        return ()
+    node = _derive_certified_ratio_node(target, raw, [], {})
+    if node is None:
+        return ()
+    return tuple(sorted(node[1]))
