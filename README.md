@@ -26,7 +26,7 @@ cd TraceISO
 - **Windows:** Run `00_Setup_Update_Dependencies.bat`, then `01_TraceISO_Launcher.bat`.
 - **macOS:** Run `00_Setup_Update_Dependencies.command`, then `01_TraceISO_Launcher.command`.
 
-The setup creates a virtual environment and installs the required packages. The launcher opens TraceISO in your browser, normally at `http://localhost:8501`. Keep the launcher window open while using the app.
+The setup creates a virtual environment and installs the required packages. The launcher opens TraceISO in your browser. Keep the launcher window open while using the app. If the browser does not open, copy the address the launcher shows (on Windows, in the **Setup Log**); the port, and on Windows the path, can change between launches, so do not bookmark it.
 
 If macOS reports that the `.command` files are not executable after ZIP extraction, run `chmod +x *.command` once in the TraceISO folder. For terminal installation, platform-specific instructions and troubleshooting, see the [first-time user guide](FIRST_TIME_USER_GUIDE.md).
 

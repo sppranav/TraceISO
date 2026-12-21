@@ -403,6 +403,8 @@ def _handle_file_upload(uploaded_file) -> None:
 
     # Same file, different Data Preference: a reread of the other stream. Run
     # identities and classifications are captured here and carried over below.
+    # Since 2026-12-21 no UI control changes the preference; this path is kept
+    # for sessions and programmatic callers that set it directly.
     rereading = bool(
         state.samples
         and state.loaded_file == uploaded_file.name

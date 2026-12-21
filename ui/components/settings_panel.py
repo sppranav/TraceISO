@@ -482,26 +482,6 @@ def render_processing_settings(
                 help=threshold_help,
             )
 
-        data_pref = st.selectbox(
-            "Data Preference",
-            options=["auto", "raw", "corrected"],
-            index=["auto", "raw", "corrected"].index(current_config.data_preference),
-            format_func={
-                "auto": "Automatic",
-                "raw": "Raw instrument data",
-                "corrected": "Instrument-corrected data",
-            }.get,
-            key=f"{key_prefix}_data_pref",
-            help=(
-                "Choose the HDF5 data stream used for ratios and intensities. "
-                "Automatic uses instrument-corrected data when available and otherwise "
-                "uses the raw stream. Changing this rereads the file and clears the "
-                "processed result. Sample types, Include settings and calibration "
-                "standards are kept; manual cycle exclusions, cycle windows, custom "
-                "ratios and per-sample uncertainty settings are reset."
-            ),
-        )
-
         global_cycle = st.checkbox(
             "Use Global Cycle Range",
             value=current_config.global_cycle_range,
@@ -1039,7 +1019,11 @@ def render_processing_settings(
         sr_session_anchoring=sr_session_anchoring,
         sr_calibration_standard_ids=sr_calibration_standard_ids,
         include_certified_uncertainty=current_config.include_certified_uncertainty,
-        data_preference=data_pref,
+        # No control since 2026-12-21: Data Extractor files have one stream, so
+        # the choice did nothing for them. The saved value is passed through
+        # unchanged so an explicit raw/corrected never resets to auto (which
+        # would reread the file) and stays recorded in exports.
+        data_preference=current_config.data_preference,
         global_cycle_range=global_cycle,
         drift=updated_drift,
         ssb_mode=ssb_mode,
